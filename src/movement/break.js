@@ -67,10 +67,7 @@ class MoveForwardDownBreak extends Move {
       .reduce((sum, digTime) => sum + digTime, 0);
 
     // === Cost ===
-    let cost =
-      this.COST_BREAK +
-      totalDigTime * node.attributes.break.length +
-      this.COST_FALL;
+    let cost = this.COST_BREAK + totalDigTime + this.COST_FALL;
 
     node.attributes.cost = cost;
     node.attributes.fallDistance = 1;

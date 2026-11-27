@@ -30,7 +30,7 @@ class MoveSwimForward extends Move {
     // console.log("We swim fr");
 
     // Head must be clear or water
-    if (!this.isAir(head) && !this.isWater(head)) return;
+    if (!this.isCellClear(head) && !this.isWater(head)) return;
 
     node.attributes = {
       name: this.name,
@@ -38,6 +38,13 @@ class MoveSwimForward extends Move {
       cost: this.COST_SWIM ?? this.COST_NORMAL + 1.2,
     };
     node.attributes.canStandOnTop = false;
+    const waterBlock = this.getBlock(below);
+    node.attributes.safeToHold =
+      this.isAir(node) &&
+      waterBlock?.name === "water" &&
+      (waterBlock.getProperties?.()?.level ?? 0) === 0 &&
+      this.isCellClear(head) &&
+      !this.isWater(head);
 
     neighbors.push(this.makeMovement(node, node.attributes.cost));
   }
@@ -70,7 +77,11 @@ class MoveSwimStart extends Move {
     // ═══════════════════════════
     // CASE 1: Step into shallow water (feet in water, head in air)
     // ═══════════════════════════
-    if (this.isAir(node) && this.isWater(nodeBelow) && this.isAir(head)) {
+    if (
+      this.isCellClear(node) &&
+      this.isWater(nodeBelow) &&
+      this.isCellClear(head)
+    ) {
       const trueNode = nodeBelow;
       trueNode.attributes = {
         name: this.name + "_step",
@@ -174,29 +185,7 @@ class MoveSwimExit extends Move {
   }
 
   addNeighbors(neighbors, node, originVec, isClimbingOut) {
-    const head = node.up(1);
-    const nodeBelow = node.down(1);
-    // console.log("===========");
-    // console.log(node);
-    // console.log(this.getBlock(node));
-    // console.log("===========");
-    // Target must be air (or allow stepping on lily pads/etc)
-    if (!this.isAir(node) && !this.getBlock(node)?.name.includes("lily"))
-      return;
-
-    // Must have solid ground to step onto
-    if (!this.isSolid(nodeBelow)) return;
-
-    // Head must be clear
-    if (!this.isAir(head) && !this.isWater(head)) return;
-
-    // Can't exit onto farmland or other special blocks
-    const belowBlock = this.getBlock(nodeBelow);
-    if (
-      belowBlock.name.includes("farmland") ||
-      belowBlock.name.includes("soul_sand")
-    )
-      return;
+    if (!this.isStandable(node)) return;
 
     const cost = isClimbingOut
       ? (this.COST_SWIM_EXIT ?? this.COST_NORMAL + 2.5) + this.COST_UP
@@ -236,12 +225,12 @@ class MoveSwimUp extends Move {
 
     // Target must be water or air at surface
     const validTarget =
-      this.isWater(node) || (this.isAir(node) && this.isWater(below));
+      this.isWater(node) || (this.isCellClear(node) && this.isWater(below));
 
     if (!validTarget) return;
 
-    // Head must be clear
-    if (this.isWalkable(head)) return;
+    // Head space may contain air or water, but not a collision shape.
+    if (!this.isWater(head) && !this.isCellClear(head)) return;
 
     const cost = this.COST_SWIM ?? this.COST_NORMAL + 1.2;
 
@@ -253,6 +242,13 @@ class MoveSwimUp extends Move {
       cost,
     };
     node.attributes.canStandOnTop = false;
+    const waterBlock = this.getBlock(below);
+    node.attributes.safeToHold =
+      this.isAir(node) &&
+      waterBlock?.name === "water" &&
+      (waterBlock.getProperties?.()?.level ?? 0) === 0 &&
+      this.isCellClear(head) &&
+      !this.isWater(head);
 
     neighbors.push(this.makeMovement(node, cost));
   }
@@ -318,21 +314,15 @@ class MoveSwimDiagonal extends Move {
       if (!this.isWater(originVec)) continue;
 
       const node = originVec.offset(dir.x, 0, dir.z);
-      this.addNeighbors(neighbors, node, originVec);
+      const adj1 = originVec.offset(dir.x, 0, 0);
+      const adj2 = originVec.offset(0, 0, dir.z);
+      this.addNeighbors(neighbors, node, adj1, adj2);
     }
   }
 
-  addNeighbors(neighbors, node, originVec) {
-    const below = node.down(1);
-    const head = node.up(1);
-
-    // Target must be water or air at surface
-    const nodeIsSwimmable =
-      this.isWater(node) || (this.isAir(node) && this.isWater(below));
-    if (!nodeIsSwimmable) return;
-
-    // Head clear or water
-    if (!this.isAir(head) && !this.isWater(head)) return;
+  addNeighbors(neighbors, node, adj1, adj2) {
+    if (!this.isSwimmable(adj1) && !this.isSwimmable(adj2)) return;
+    if (!this.isSwimmable(node)) return;
 
     node.attributes = {
       name: this.name,
@@ -342,6 +332,18 @@ class MoveSwimDiagonal extends Move {
     node.attributes.canStandOnTop = false;
 
     neighbors.push(this.makeMovement(node, node.attributes.cost));
+  }
+
+  isSwimmable(node) {
+    const below = node.down(1);
+    const nodeIsSwimmable =
+      this.isWater(node) || (this.isAir(node) && this.isWater(below));
+
+    return (
+      nodeIsSwimmable &&
+      this.isCellClear(node) &&
+      this.isCellClear(node.up(1))
+    );
   }
 }
 

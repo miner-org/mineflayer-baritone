@@ -5,7 +5,7 @@ class MoveForward extends Move {
     if (!node.canStandOnTop) return;
 
     for (const dir of cardinalDirections) {
-      const snappedY = Math.floor(origin.y + 0.5); // round to nearest block
+      const snappedY = origin.y;
       const originVec = new DirectionalVec3(origin.x, snappedY, origin.z, dir);
       const node = originVec.forward(1);
 
@@ -19,43 +19,10 @@ class MoveForward extends Move {
     const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
     const canBreak = this.config.breakBlocks;
 
-    const isSolidBelow = this.isSolid(below) && !this.isClimbable(below);
+    const isSolidBelow = this.hasSupport(node);
     const interactable = this.isInteractable(node) && !this.isTrapdoor(node);
-    const isFeetAir = this.isAir(node) || this.isCarpetLike(node);
-    const isHeadAir = this.isAir(head);
-
-    // Check if we're currently standing on a bottom trapdoor at origin
-    const originIsOnBottomTrapdoor = this.isBottomTrapdoor(originVec);
-
-    // Top trapdoors: always walkable like a solid floor
-    // Bottom trapdoors: only walkable if we're already standing on a bottom trapdoor
-    const isWalkableTrapdoorBelow =
-      (this.isTopTrapdoor(below) &&
-        !this.getBlock(below).getProperties().open) ||
-      (this.isBottomTrapdoor(node) &&
-        originIsOnBottomTrapdoor &&
-        !this.getBlock(node).getProperties().open);
-
-    if (
-      this.isWalkable(head) &&
-      ((this.isSlab(below) && this.isHalfSlab(below)) ||
-        (this.isSlab(node) && this.isHalfSlab(node)) ||
-        isWalkableTrapdoorBelow)
-    ) {
-      node.attributes = {
-        name: this.name,
-        break: [],
-        place: [],
-        crouch: false,
-        cost: this.COST_NORMAL,
-        interact: false,
-      };
-
-      if (this.isSlab(node)) node.y += this.getMaxY(node);
-
-      neighbors.push(this.makeMovement(node, node.attributes.cost));
-      return;
-    }
+    const isFeetAir = this.isAir(node);
+    const isHeadAir = this.isCellClear(head);
 
     //interactions
     if (isSolidBelow && interactable) {
@@ -71,6 +38,26 @@ class MoveForward extends Move {
       };
 
       neighbors.push(this.makeMovement(node, node.attributes.cost));
+      return;
+    }
+
+    const target = this.findStandablePosition(
+      node,
+      originVec.y,
+      originVec.y + (this.bot.physics?.stepHeight ?? 0.6),
+    );
+
+    if (target) {
+      target.attributes = {
+        name: this.name,
+        break: [],
+        place: [],
+        crouch: false,
+        cost: this.COST_NORMAL,
+        interact: false,
+      };
+
+      neighbors.push(this.makeMovement(target, target.attributes.cost));
       return;
     }
 
@@ -139,7 +126,7 @@ class MoveForward extends Move {
 
     // --- HEAD check ---
     if (
-      !this.isAir(head) &&
+      !this.isCellClear(head) &&
       !this.getBlock(head).name.includes("torch") &&
       !interactable
     ) {
@@ -162,23 +149,19 @@ class MoveForward extends Move {
       }
     }
 
-    if (!canBreak && !this.isStandable(node)) return;
+    if (!canBreak && !this.isStandable(node) && !canStand) return;
 
     /**@type {number} */
     const totalDigTime = node.attributes.break
       .map((vec) => {
         const obj = this.bestHarvestTool(vec);
-
         if (!obj) return 0;
-
         return obj.digTime / 100;
       })
       .reduce((sum, digTime) => sum + digTime, 0);
 
     const breakCost =
-      node.attributes.break.length > 0
-        ? this.COST_BREAK + totalDigTime * node.attributes.break.length
-        : 0;
+      node.attributes.break.length > 0 ? this.COST_BREAK + totalDigTime : 0;
 
     const placeCost =
       node.attributes.place.length > 0
@@ -245,10 +228,23 @@ class MoveDiagonal extends Move {
 
     if (adj1Blocked && adj2Blocked) return;
 
+    const interactable = this.isInteractable(node) && !this.isTrapdoor(node);
+
+    if (interactable && this.isStandable) {
+      node.attributes["name"] = this.name;
+      const cost = this.COST_DIAGONAL;
+      node.attributes["cost"] = cost;
+      node.attributes["canStandOnTop"] = true;
+      node.attributes["interact"] = true;
+      node.attributes["interactBlock"] = node;
+      neighbors.push(this.makeMovement(node, cost));
+      return;
+    }
+
     if (
       this.isWalkable(node) &&
       this.isStandable(node) &&
-      this.isWalkable(headNode)
+      this.isCellClear(headNode)
     ) {
       node.attributes["name"] = this.name;
       const cost = this.COST_DIAGONAL;
@@ -263,7 +259,7 @@ class MoveForwardUp extends Move {
   generate(cardinalDirections, origin, neighbors, end, node) {
     if (!node.canStandOnTop) return;
     for (const dir of cardinalDirections) {
-      const snappedY = Math.floor(origin.y + 0.5); // round to nearest block
+      const snappedY = origin.y;
       const originVec = new DirectionalVec3(origin.x, snappedY, origin.z, dir);
 
       if (this.isWater(originVec)) return;
@@ -297,7 +293,7 @@ class MoveForwardUp extends Move {
     };
 
     // === EARLY EXIT if already standable ===
-    if (this.isStandable(node) && this.isAir(above)) {
+    if (this.isStandable(node) && this.isCellClear(above)) {
       if (
         this.isStair(below) &&
         !this.isTopStair(below) &&
@@ -337,7 +333,13 @@ class MoveForwardUp extends Move {
     if (!canBreak && !this.isStandable(node)) return;
 
     if (!canBreak) {
-      if (!this.isAir(node) || !this.isAir(head) || !this.isAir(above)) return;
+      if (
+        !this.isCellClear(node) ||
+        !this.isCellClear(head) ||
+        !this.isCellClear(above)
+      ) {
+        return;
+      }
     }
 
     if (
@@ -356,17 +358,13 @@ class MoveForwardUp extends Move {
     const totalDigTime = node.attributes.break
       .map((vec) => {
         const obj = this.bestHarvestTool(vec);
-
         if (!obj) return 0;
-
         return obj.digTime / 100;
       })
       .reduce((sum, digTime) => sum + digTime, 0);
 
     const breakCost =
-      node.attributes.break.length > 0
-        ? this.COST_BREAK + totalDigTime * node.attributes.break.length
-        : 0;
+      node.attributes.break.length > 0 ? this.COST_BREAK + totalDigTime : 0;
     const placeCost =
       node.attributes.place.length > 0
         ? this.COST_PLACE * node.attributes.place.length
@@ -415,7 +413,7 @@ class MoveForwardDown extends Move {
   generate(cardinalDirections, origin, neighbors, end, node) {
     if (!node.canStandOnTop) return;
     for (const dir of cardinalDirections) {
-      const snappedY = Math.floor(origin.y + 0.5); // round to nearest block
+      const snappedY = origin.y;
       const originVec = new DirectionalVec3(origin.x, snappedY, origin.z, dir);
 
       // forward at same Y as originVec
@@ -439,73 +437,63 @@ class MoveForwardDown extends Move {
     if (!this.isWalkable(forward)) return;
 
     const maxFall = this.config.maxFallDist ?? 3;
+    const targetNode = this.findStandablePosition(
+      forward,
+      originVec.y - maxFall,
+      originVec.y,
+    );
+
+    if (targetNode && targetNode.y < originVec.y - 1e-7) {
+      const fallDistance = originVec.y - targetNode.y;
+
+      targetNode.attributes = {
+        name: this.name,
+        fallDistance,
+        originVec,
+        break: [],
+        place: [],
+        canStandOnTop: true,
+      };
+
+      const cost = this.COST_FALL + (fallDistance > 1 ? fallDistance : 0);
+      targetNode.attributes.cost = cost;
+      neighbors.push(this.makeMovement(targetNode, cost));
+      return;
+    }
+
+    if (targetNode) return;
+
     let fallDistance = 0;
     let below = forward.down(1);
-
-    // console.log(this.getBlock(below));
-
-    // count how many air blocks until we hit a solid or exceed maxFall
     while (fallDistance < maxFall && this.isAir(below)) {
       fallDistance++;
       below = below.down(1);
     }
 
     const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
-
-    // If we ended on air, try scaffolding
-    let willPlace = false;
-
-    if (this.isAir(below)) {
-      if (canPlace && this.canPlaceBlock(below) && this.canAffordPlacement(1)) {
-        willPlace = true;
-      } else {
-        return; // no landing, no scaffold → invalid move
-      }
-    }
-
     if (
-      !willPlace &&
-      !this.isSolid(below) &&
-      !this.isHalfSlab(below) &&
-      !this.isBottomTrapdoor(below)
-    )
+      !this.isAir(below) ||
+      !canPlace ||
+      !this.canPlaceBlock(below) ||
+      !this.canAffordPlacement(1)
+    ) {
       return;
-
-    // ignore farmland as landing (same as before)
-    if (this.getBlock(below).name.includes("farmland")) return;
-
-    let targetNode;
-
-    if (willPlace) {
-      targetNode = below.up(1);
-    } else {
-      const isBottomTD = this.isBottomTrapdoor(below);
-      targetNode = this.isHalfSlab(below)
-        ? below.up(0.5)
-        : isBottomTD
-          ? below.up(0.1875)
-          : below.up(1);
     }
 
-    targetNode.attributes = targetNode.attributes || {};
-    targetNode.attributes.name = this.name;
-    targetNode.attributes.fallDistance = fallDistance;
-    targetNode.attributes.originVec = originVec;
-    targetNode.attributes.break = [];
-    targetNode.attributes.place = [];
-    targetNode.attributes.canStandOnTop = true;
-
-    if (willPlace) {
-      targetNode.attributes.place.push(below.clone());
-    }
-
-    const placeCost = willPlace ? this.COST_PLACE : 0;
-    const cost =
-      this.COST_FALL + (fallDistance > 1 ? fallDistance : 0) + placeCost;
-
-    targetNode.attributes.cost = cost;
-
-    neighbors.push(this.makeMovement(targetNode, cost));
+    const target = below.up(1);
+    target.attributes = {
+      name: this.name,
+      fallDistance,
+      originVec,
+      break: [],
+      place: [below.clone()],
+      canStandOnTop: true,
+      cost:
+        this.COST_FALL +
+        (fallDistance > 1 ? fallDistance : 0) +
+        this.COST_PLACE,
+    };
+    neighbors.push(this.makeMovement(target, target.attributes.cost));
   }
 }
 
@@ -520,7 +508,7 @@ class MoveDiagonalUp extends Move {
     ];
 
     for (const offset of diagonalOffsets) {
-      const snappedY = Math.floor(origin.y + 0.5); // round to nearest block
+      const snappedY = origin.y;
       const originVec = new DirectionalVec3(
         origin.x,
         snappedY,
@@ -528,11 +516,13 @@ class MoveDiagonalUp extends Move {
         offset,
       );
 
+      if (!this.isCellClear(originVec.up(2))) return;
+
       const node = originVec.offset(offset.x, 1, offset.z);
 
       if (this.isClimbable(originVec)) continue;
 
-      if (!this.isWalkable(originVec.up(1))) continue;
+      if (!this.isCellClear(originVec.up(1))) continue;
 
       // Check cardinal adjacent blocks
       const adj1 = originVec.offset(offset.x, 1, 0); // East/West
@@ -554,7 +544,7 @@ class MoveDiagonalUp extends Move {
     if (!this.isWalkable(node) || !this.isStandable(node)) return;
 
     // Headspace must be clear
-    if (!this.isAir(headNode)) return;
+    if (!this.isCellClear(headNode)) return;
 
     node.attributes["name"] = this.name;
     const cost = this.COST_DIAGONAL + this.COST_UP;
@@ -579,7 +569,7 @@ class MoveDiagonalDown extends Move {
     ];
 
     for (const offset of diagonalOffsets) {
-      const snappedY = Math.floor(origin.y + 0.5);
+      const snappedY = origin.y;
       const originVec = new DirectionalVec3(
         origin.x,
         snappedY,
@@ -606,55 +596,37 @@ class MoveDiagonalDown extends Move {
     if (!this.isWalkable(forwardDiag)) return;
 
     const maxFall = this.config.maxFallDist ?? 3;
-    const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
-
-    let fallDistance = 0;
-    let below = forwardDiag.down(1);
-
-    // Scan downward
-    while (fallDistance < maxFall && this.isAir(below)) {
-      fallDistance++;
-      below = below.down(1);
-    }
-
+    let targetNode = this.findStandablePosition(
+      forwardDiag,
+      originVec.y - maxFall,
+      originVec.y,
+    );
+    let fallDistance = targetNode ? originVec.y - targetNode.y : 0;
+    let below = null;
     let willPlace = false;
 
-    // If still air after scan → try scaffold
-    if (this.isAir(below)) {
-      if (canPlace && this.canPlaceBlock(below) && this.canAffordPlacement(1)) {
-        willPlace = true;
-      } else {
+    if (!targetNode) {
+      const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
+      below = forwardDiag.down(1);
+      while (fallDistance < maxFall && this.isAir(below)) {
+        fallDistance++;
+        below = below.down(1);
+      }
+
+      if (
+        !this.isAir(below) ||
+        !canPlace ||
+        !this.canPlaceBlock(below) ||
+        !this.canAffordPlacement(1)
+      ) {
         return;
       }
-    }
 
-    // Validate landing if not placing
-    if (
-      !willPlace &&
-      !this.isSolid(below) &&
-      !this.isHalfSlab(below) &&
-      !this.isBottomTrapdoor(below)
-    )
-      return;
-
-    if (!willPlace && this.getBlock(below).name.includes("farmland")) return;
-
-    // Build target landing position
-    let targetNode;
-    if (willPlace) {
+      willPlace = true;
       targetNode = below.up(1);
-    } else {
-      const isBottomTD = this.isBottomTrapdoor(below);
-      targetNode = this.isHalfSlab(below)
-        ? below.up(0.5)
-        : isBottomTD
-          ? below.up(0.1875)
-          : below.up(1);
     }
 
-    const headNode = targetNode.up(1);
-
-    if (!this.isWalkable(headNode)) return;
+    if (fallDistance < 1) return;
 
     targetNode.attributes = targetNode.attributes || {};
     targetNode.attributes.name = this.name;
@@ -664,7 +636,7 @@ class MoveDiagonalDown extends Move {
     targetNode.attributes.break = [];
     targetNode.attributes.canStandOnTop = true;
 
-    if (willPlace) {
+    if (willPlace && below) {
       targetNode.attributes.place.push(below.clone());
     }
 

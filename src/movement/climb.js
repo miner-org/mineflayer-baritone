@@ -16,7 +16,7 @@ class MoveLadderEnter extends Move {
 
     const isFromSolid = this.isSolid(below);
     const isLadder = this.isClimbable(node);
-    const headClear = this.isAir(head) || this.isClimbable(head);
+    const headClear = this.isCellClear(head) || this.isClimbable(head);
 
     if (isFromSolid && isLadder && headClear) {
       node.attributes["name"] = this.name;
@@ -66,7 +66,7 @@ class MoveLadderExit extends Move {
     const fromLadder = this.isClimbable(originVec);
     const toStandable = this.isStandable(node);
     const blockBelow = this.isSolid(below);
-    const headClear = this.isAir(head);
+    const headClear = this.isCellClear(head);
 
     if (fromLadder && toStandable && blockBelow && headClear) {
       node.attributes["name"] = this.name;

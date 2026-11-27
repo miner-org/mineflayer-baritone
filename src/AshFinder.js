@@ -1,6 +1,6 @@
 const EventEmitter = require("events");
 const PathExecutor = require("./executor");
-const { Goal, GoalNear, GoalFollowEntity } = require("./goal");
+const { Goal, GoalNear, GoalExact, GoalFollowEntity } = require("./goal");
 const { createEndFunc } = require("./utils");
 
 const { Vec3 } = require("vec3");
@@ -32,7 +32,7 @@ class AshFinderPlugin extends EventEmitter {
 
     this._visitedChunks = new Set();
     this._pathCache = new PathCache();
-    this._searchController = {};
+    this._searchControllers = new Set();
     this._globalVirtual = new Map();
 
     bot.on("spawn", () => {
@@ -51,42 +51,76 @@ class AshFinderPlugin extends EventEmitter {
         this._pathCache.invalidateBlock(newBlock.position);
       }
     });
+
+    bot.on("chunkColumnLoad", (columnCorner) => {
+      this.#pathExecutor?.triggerReplan(columnCorner);
+    });
   }
 
   /**
    * @param {Goal} goal
-   * @param {{ excludedPositions?: Vec3[] }} [options={}]
-   * @returns {Promise<{ path: Cell[], status: string, visitedChunks: Set<string> }>}
+   * @param {{
+   *   excludedPositions?: Vec3[],
+   *   primaryTimeoutMs?: number,
+   *   failureTimeoutMs?: number,
+   *   maxFrontierHits?: number,
+   *   minSegmentBlocks?: number,
+   *   startNode?: Cell,
+   *   preferredPath?: Cell[],
+   *   signal?: AbortSignal,
+   * }} [options={}]
+   * @returns {Promise<object>}
    */
   async generatePath(goal, options = {}) {
     const endFunc = createEndFunc(goal);
     const position = goal.getPosition().clone();
+    const startNode = options.startNode ?? null;
+    const startPosition =
+      startNode?.worldPos ?? this.bot.entity.position.clone();
+    const controller = new AbortController();
+    const searchController = {
+      debug: this.debug,
+      signal: controller.signal,
+      abort: () => controller.abort(),
+      active: false,
+    };
+    const abortFromCaller = () => controller.abort();
+    if (options.signal?.aborted) controller.abort();
+    else {
+      options.signal?.addEventListener("abort", abortFromCaller, {
+        once: true,
+      });
+    }
+    this._searchControllers.add(searchController);
 
-    this._searchController.debug = this.debug;
     // const warmNodes = this._pathCache.getWarmNodes(
     //   this.bot.entity.position.clone(),
     // );
 
-    const result = await astar(
-      this.bot.entity.position.clone(),
-      position,
-      goal,
-      this.bot,
-      endFunc,
-      this.config,
-      { excludedPositions: [], ...options },
-      this.debug,
-      this._searchController,
-    );
+    try {
+      const result = await astar(
+        startPosition,
+        position,
+        goal,
+        this.bot,
+        endFunc,
+        this.config,
+        { excludedPositions: [], ...options, signal: controller.signal },
+        this.debug,
+        searchController,
+      );
 
-    if (result.status === "found" && result.closedNodes) {
-      this._pathCache.store(result.visitedChunks, result.closedNodes);
+      if (result.type === "GOAL" && result.closedNodes) {
+        this._pathCache.store(result.visitedChunks, result.closedNodes);
+      }
+
+      this._visitedChunks = result.visitedChunks || new Set();
+      return result;
+    } finally {
+      options.signal?.removeEventListener("abort", abortFromCaller);
+      searchController.active = false;
+      this._searchControllers.delete(searchController);
     }
-
-    this._searchController.active = false;
-    this._visitedChunks = result.visitedChunks || new Set();
-
-    return result;
   }
 
   // -------------------------------------------------------------------------
@@ -142,6 +176,77 @@ class AshFinderPlugin extends EventEmitter {
     };
   }
 
+  /** @returns {boolean} */
+  isNavigating() {
+    return !this.stopped || this.isPathing || !!this.following;
+  }
+
+  /** @returns {boolean} */
+  isStopped() {
+    return this.stopped && !this.isPathing;
+  }
+
+  /** @returns {Goal | null} */
+  getCurrentGoal() {
+    return this.currentGoal;
+  }
+
+  /**
+   * Apply a partial config update.
+   *
+   * @param {Record<string, any>} config
+   * @returns {AshFinderConfig}
+   */
+  setConfig(config = {}) {
+    if (!config || typeof config !== "object") {
+      throw new Error("Config must be an object.");
+    }
+
+    for (const [key, value] of Object.entries(config)) {
+      this.config.set(key, value);
+    }
+
+    return this.config;
+  }
+
+  /**
+   * Return either the whole config object or a single value.
+   *
+   * @param {string} [key]
+   * @returns {any}
+   */
+  getConfig(key) {
+    return key === undefined ? this.config : this.config.get(key);
+  }
+
+  /**
+   * Reset all config values back to the defaults.
+   *
+   * @returns {AshFinderConfig}
+   */
+  resetConfig() {
+    this.config.reset();
+    return this.config;
+  }
+
+  /**
+   * Toggle a boolean config entry or force it to a value.
+   *
+   * @param {string} key
+   * @param {boolean} [force]
+   * @returns {boolean}
+   */
+  toggleConfig(key, force) {
+    const current = this.config.get(key);
+    if (typeof current !== "boolean") {
+      throw new Error(`Config key "${key}" is not boolean.`);
+    }
+
+    const next = typeof force === "boolean" ? force : !current;
+    this.config.set(key, next);
+    return next;
+  }
+
   stop() {
     this.path = [];
     this.stopped = true;
@@ -149,6 +254,9 @@ class AshFinderPlugin extends EventEmitter {
     this.isPathing = false;
     this.following = null;
     this.bot.clearControlStates();
+    for (const searchController of this._searchControllers) {
+      searchController.abort();
+    }
     this.#pathExecutor?.stop("pathfinder stopping");
     this.emit("stopped");
   }
@@ -157,7 +265,13 @@ class AshFinderPlugin extends EventEmitter {
    * Navigate to `goal`, replanning if the path is partial.
    *
    * @param {Goal} goal
-   * @param {{ excludedPositions?: Vec3[] }} [options={}]
+   * @param {{
+   *   excludedPositions?: Vec3[],
+   *   primaryTimeoutMs?: number,
+   *   failureTimeoutMs?: number,
+   *   maxFrontierHits?: number,
+   *   minSegmentBlocks?: number,
+   * }} [options={}]
    * @returns {Promise<{ status: "success" | "failed", error?: Error }>}
    */
   async goto(goal, options = {}) {
@@ -171,54 +285,56 @@ class AshFinderPlugin extends EventEmitter {
     this.isPathing = true;
     this.currentGoal = goal;
 
-    // If the goal chunk isn't loaded yet, shorten the search timeout so we
-    // don't wait 30 s for a path that can't exist yet.
-    const defaultTimeout = this.config.thinkTimeout;
-    const isLoaded = this.bot.blockAt(goal.getPosition()) !== null;
-    if (!isLoaded) {
-      if (this.debug)
-        console.log(
-          "[AshFinder] Goal chunk not loaded — using 1s think timeout",
-        );
-      this.config.thinkTimeout = 1000;
-    }
-
     // Validate elytra if fly mode is on.
-    if (this.config.fly) {
-      const torsoSlot = this.bot.getEquipmentDestSlot("torso");
-      const wearing = this.bot.inventory.slots[torsoSlot];
-      if (!wearing?.name.includes("elytra")) {
-        const inInventory = this.bot.inventory
-          .items()
-          .find((i) => i.name.includes("elytra"));
-        if (!inInventory)
-          throw new Error("Fly mode is enabled but no elytra found.");
-      }
-    }
+    // if (this.config.fly) {
+    //   const torsoSlot = this.bot.getEquipmentDestSlot("torso");
+    //   const wearing = this.bot.inventory.slots[torsoSlot];
+    //   if (!wearing?.name.includes("elytra")) {
+    //     const inInventory = this.bot.inventory
+    //       .items()
+    //       .find((i) => i.name.includes("elytra"));
+    //     if (!inInventory)
+    //       throw new Error("Fly mode is enabled but no elytra found.");
+    //   }
+    // }
 
     try {
-      const { path, status, bestNode } = await this.generatePath(goal, options);
+      const result = await this.generatePath(goal, options);
+      if (result.type === "CANCELLED") {
+        return { status: "cancelled" };
+      }
+      if (
+        result.type === "FAILURE" &&
+        result.frontierChunks?.size === 0
+      ) {
+        throw new Error(`Path search failed: ${result.reason}.`);
+      }
 
       if (this.debug) {
         console.log(
-          path.map(
+          result.path.map(
             (node) =>
               `${node.attributes.name} (origin:${
                 node.attributes.originVec ?? "none"
               }) (Target: ${node.worldPos}) (cost: ${node.gCost})`,
           ),
         );
-        console.log("Path status:", status);
+        console.log("Path result:", result.type, result.reason ?? "");
       }
 
-      const executionPromise = this.#pathExecutor.setPath(path, {
-        partial: status === "partial",
+      const executionPromise = this.#pathExecutor.setPath(result.path, {
+        type: result.type,
+        reason: result.reason,
         targetGoal: goal,
-        bestNode,
         pathOptions: options,
+        frontierChunks: result.frontierChunks,
       });
 
-      this.emit("pathStarted", { path, status, goal });
+      this.emit("pathStarted", {
+        path: result.path,
+        status: result.type,
+        goal,
+      });
 
       await executionPromise;
       return { status: "success" };
@@ -229,7 +345,6 @@ class AshFinderPlugin extends EventEmitter {
       this.stopped = true;
       this.isPathing = false;
       this.currentGoal = null;
-      this.config.thinkTimeout = defaultTimeout;
     }
   }
 
@@ -285,19 +400,21 @@ class AshFinderPlugin extends EventEmitter {
   /**
    * Execute a pre-computed path result (e.g. from `generatePath`).
    *
-   * @param {{ path: Cell[], status: "found" | "partial" }} object
+   * @param {{ path: Cell[], type?: string, reason?: string, status?: "found" | "partial" }} object
    * @param {Goal} goal
    * @returns {Promise<{ status: "success" | "failed", error?: Error }>}
    */
   async gotoWithPath(object, goal) {
     const { path, status } = object;
+    const type = object.type ?? (status === "partial" ? "SEGMENT" : "GOAL");
 
     const executionPromise = this.#pathExecutor.setPath(path, {
-      partial: status === "partial",
+      type,
+      reason: object.reason ?? (type === "SEGMENT" ? "TIMEOUT" : null),
       targetGoal: goal,
     });
 
-    this.emit("pathStarted", { path, status, goal });
+    this.emit("pathStarted", { path, status: type, goal });
 
     try {
       await executionPromise;
@@ -349,6 +466,13 @@ class AshFinderPlugin extends EventEmitter {
   }
 
   /**
+   * Convenience alias for followEntity().
+   */
+  async follow(entity, options = {}) {
+    return this.followEntity(entity, options);
+  }
+
+  /**
    * Stop following the current entity.
    */
   stopFollowing() {
@@ -376,11 +500,12 @@ class AshFinderPlugin extends EventEmitter {
     const key = this.posKey(pos);
     this._globalVirtual.set(key, state);
 
-    if (this._searchController?.active) {
-      this._searchController.applyVirtual(key, state);
+    for (const searchController of this._searchControllers) {
+      if (!searchController.active) continue;
+      searchController.applyVirtual(key, state);
 
       const { pruneOpenSet } = require("./utils");
-      pruneOpenSet(this._searchController, this.bot, this.config);
+      pruneOpenSet(searchController, this.bot, this.config);
     }
   }
 
@@ -391,8 +516,8 @@ class AshFinderPlugin extends EventEmitter {
     const p = pos.floored ? pos.floored() : pos;
     if (this.debug) console.log(`[AshFinder] notifyBlockBroken ${p}`);
 
-    if (this._searchController?.nodemanager) {
-      this._searchController.nodemanager.markNode(p, "broken");
+    for (const searchController of this._searchControllers) {
+      searchController.nodemanager?.markNode(p, "broken");
     }
     this.applyVirtualToSearch(p, "air");
   }
@@ -404,8 +529,8 @@ class AshFinderPlugin extends EventEmitter {
     const p = pos.floored ? pos.floored() : pos;
     if (this.debug) console.log(`[AshFinder] notifyBlockPlaced ${p}`);
 
-    if (this._searchController?.nodemanager) {
-      this._searchController.nodemanager.markNode(p, "placed");
+    for (const searchController of this._searchControllers) {
+      searchController.nodemanager?.markNode(p, "placed");
     }
     this.applyVirtualToSearch(p, "placed");
   }
@@ -416,6 +541,7 @@ const DEFAULT_CONFIG = {
   blocksToStayAway: ["cactus", "cobweb", "lava", "gravel"],
   avoidDistance: 8,
   experimentalMoves: false,
+  greedy: false,
   /**
    * Will be bypassed by parkour moves tho
    */
@@ -423,7 +549,8 @@ const DEFAULT_CONFIG = {
   swimming: true,
   placeBlocks: false,
   breakBlocks: false,
-  hWeight: 1.67,
+  hWeight: 1.12,
+  maxReopens: 3,
   parkour: true,
   checkBreakUpNodes: true,
   proParkour: false,
@@ -446,6 +573,7 @@ const DEFAULT_CONFIG = {
     "cobbled_deepslate",
     "deepslate",
     "calcite",
+    "netherrack",
   ],
   interactableBlocks: [
     "oak_door",
@@ -487,7 +615,14 @@ const DEFAULT_CONFIG = {
     "piston_head",
   ],
   thinkTimeout: 30000,
-  stuckTimeout: 5000,
+  primaryTimeoutMs: 30000,
+  failureTimeoutMs: 30000,
+  maxFrontierHits: 50,
+  minSegmentBlocks: 5,
+  planAheadTicks: 150,
+  frontierWatchdogMs: 10000,
+  maxStalledCycles: 5,
+  stuckTimeout: 3000,
   maxPartialPaths: 5,
   debugMoves: false,
 };

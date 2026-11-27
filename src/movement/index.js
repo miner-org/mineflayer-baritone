@@ -1,6 +1,7 @@
 const requireDir = require("require-dir");
 const { Vec3 } = require("vec3");
 const nbt = require("prismarine-nbt");
+const { isWaterLikeBlock } = require("../water");
 
 const cardinalDirections = [
   { x: 1, z: 0 },
@@ -169,16 +170,21 @@ class Move {
       ...metadata,
     };
 
+    /**
+     * @type {Map<string, string>}
+     */
+    this.virtualBlocks = null;
+
     // Movement costs
     this.COST_NORMAL = 1;
-    this.COST_FLY = 2;
+    this.COST_FLY = 1;
     this.COST_UP = 1.5;
     this.COST_FALL = 1.5;
-    this.COST_BREAK = 1.67;
-    this.COST_PLACE = 1.67;
+    this.COST_BREAK = 3.5;
+    this.COST_PLACE = 3.5;
     this.COST_SWIM = 1;
-    this.COST_SWIM_START = 1.1;
-    this.COST_SWIM_EXIT = 1.1;
+    this.COST_SWIM_START = 2.5;
+    this.COST_SWIM_EXIT = 2.5;
     this.COST_CLIMB = 1;
     this.COST_CRAWL = 1.6;
     this.COST_LADDER = 2;
@@ -194,14 +200,15 @@ class Move {
     if (this.config.debugMoves) console.log(`[Move:${this.name}]`, ...args);
   }
 
-  setValues(bot, config, manager, node = null) {
+  setValues(bot, config, manager, node = null, searchContext = null) {
     this._blockCache = new Map(); // Reset cache for new move generation
     this.bot = bot;
+    this.mcData = bot.registry;
     this.manager = manager;
     this.config = config;
     this.node = node; // keep the Cell (or null).
-    this.mcData = require("minecraft-data")(bot.version);
     this.virtualBlocks = new Map();
+    this.searchContext = searchContext;
   }
 
   bestHarvestTool(node) {
@@ -259,7 +266,9 @@ class Move {
       if (state === "placed") return this.mcData.blocksByName["stone"];
     }
 
-    return this.bot.blockAt(pos);
+    const block = this.bot.blockAt(pos);
+    if (!block) this.searchContext?.recordUnknown(pos);
+    return block;
   }
 
   canPlaceBlock(pos) {
@@ -273,17 +282,22 @@ class Move {
     return offsets.some(([dx, dy, dz]) => this.isSolid(pos.offset(dx, dy, dz)));
   }
 
-  // this is for slabs mostly
+  getCollisionShapes(block) {
+    if (Array.isArray(block?.shapes)) {
+      return block.shapes.filter(
+        (shape) => Array.isArray(shape) && shape.length >= 6,
+      );
+    }
+
+    return block?.boundingBox === "block" ? [[0, 0, 0, 1, 1, 1]] : [];
+  }
+
   getMaxY(node) {
     const block = this.getBlock(node);
-    if (!block) return 0;
-
-    if (!block.shapes) return 0;
-
-    if (block.shapes.length === 0) return 0;
-
-    if (block.shapes[0].length === 0) return 0;
-    return block.shapes[0]?.[4] ?? 0;
+    return this.getCollisionShapes(block).reduce(
+      (maxY, shape) => Math.max(maxY, shape[4]),
+      0,
+    );
   }
 
   isAir(pos) {
@@ -292,20 +306,18 @@ class Move {
     return (
       block.boundingBox === "empty" &&
       !this.isWater(pos) &&
+      !this.isLava(pos) &&
       !this.isScaffolding(pos)
     );
   }
 
   isSolid(pos) {
     const block = this.getBlock(pos);
-    return !!block && block.boundingBox === "block" && this.isFullBlock(pos);
-  }
-
-  isCarpetLike(pos) {
-    const block = this.getBlock(pos);
-    if (!block) return false;
-
-    return block.name.includes("carpet") || block.name === "snow";
+    return (
+      !!block &&
+      block.boundingBox === "block" &&
+      this.getCollisionShapes(block).length > 0
+    );
   }
 
   isTrapdoor(node) {
@@ -332,50 +344,67 @@ class Move {
     return this.isTrapdoor(node) && block.getProperties().half === "bottom";
   }
 
-  /**
-   * Returns true if the block at pos is air or is scheduled to be broken.
-   * Automatically considers virtual overlay from the node.
-   */
-  isFree(node, pos) {
-    const willBeAir =
-      this.isAir(pos) ||
-      (node.attributes?.break || []).some((b) => b.equals(pos));
-    return willBeAir;
-  }
+  isSpaceClear(node, height) {
+    const halfWidth = this.bot.physics?.playerHalfWidth ?? 0.3;
+    const minX = node.x - halfWidth;
+    const maxX = node.x + halfWidth;
+    const minY = node.y;
+    const maxY = node.y + height;
+    const minZ = node.z - halfWidth;
+    const maxZ = node.z + halfWidth;
+    const epsilon = 1e-7;
 
-  /**
-   * Run a function with a temporary overlay applied.
-   * overlayMap is optional; defaults to node's own overlay + this.virtualBlocks
-   */
-  withOverlay(node, fn) {
-    const oldVirtuals = this.virtualBlocks;
-    const overlay = new Map(oldVirtuals || []);
+    for (let x = Math.floor(minX); x <= Math.floor(maxX - epsilon); x++) {
+      for (let y = Math.floor(minY); y <= Math.floor(maxY - epsilon); y++) {
+        for (let z = Math.floor(minZ); z <= Math.floor(maxZ - epsilon); z++) {
+          const blockPos = new DirectionalVec3(x, y, z, { x: 0, z: 0 });
+          const block = this.getBlock(blockPos);
+          if (!block) return false;
+          if (
+            this.isWater(blockPos) &&
+            block.name?.includes("lava") &&
+            block.name?.includes("scaffolding") &&
+            block.name?.includes("fire") &&
+            this.config.blocksToStayAway?.includes(block.name)
+          ) {
+            return false;
+          }
 
-    if (node.attributes) {
-      for (const b of node.attributes.break || [])
-        overlay.set(b.toStringNoDir(), "air");
-      for (const p of node.attributes.place || [])
-        overlay.set(p.toStringNoDir(), "placed");
+          for (const shape of this.getCollisionShapes(block)) {
+            const [
+              shapeMinX,
+              shapeMinY,
+              shapeMinZ,
+              shapeMaxX,
+              shapeMaxY,
+              shapeMaxZ,
+            ] = shape;
+            if (
+              minX < x + shapeMaxX - epsilon &&
+              maxX > x + shapeMinX + epsilon &&
+              minY < y + shapeMaxY - epsilon &&
+              maxY > y + shapeMinY + epsilon &&
+              minZ < z + shapeMaxZ - epsilon &&
+              maxZ > z + shapeMinZ + epsilon
+            ) {
+              return false;
+            }
+          }
+        }
+      }
     }
 
-    this.virtualBlocks = overlay;
-    const result = fn();
-    this.virtualBlocks = oldVirtuals;
-    return result;
+    return true;
   }
 
   isWalkable(node) {
-    const block = this.getBlock(node);
-    if (!block) return false;
-    const above = this.getBlock(node.offset(0, 1, 0));
-    return (
-      !this.isScaffolding(node) &&
-      block.boundingBox === "empty" &&
-      above.boundingBox === "empty" &&
-      block.name !== "water" &&
-      !this.config.blocksToStayAway.includes(block.name) &&
-      !this.isStair(node)
-    );
+    const height =
+      this.bot.physics?.playerHeight ?? this.bot.entity?.height ?? 1.8;
+    return this.isSpaceClear(node, height);
+  }
+
+  isCellClear(node) {
+    return this.isSpaceClear(node, 1);
   }
 
   isScaffolding(node) {
@@ -387,22 +416,98 @@ class Move {
   }
 
   isStandable(node) {
-    const below = node.down(1);
+    return this.hasSupport(node) && this.isWalkable(node);
+  }
 
-    const blockBelow = this.getBlock(below);
-    if (!blockBelow || blockBelow.name === "air") return false;
+  hasSupport(node) {
+    const halfWidth = this.bot.physics?.playerHalfWidth ?? 0.3;
+    const minX = node.x - halfWidth;
+    const maxX = node.x + halfWidth;
+    const minZ = node.z - halfWidth;
+    const maxZ = node.z + halfWidth;
+    const epsilon = 1e-7;
+    const minBlockY = Math.floor(node.y) - 1;
+    const maxBlockY = Math.floor(node.y);
 
-    if (this.config.blocksToAvoid.includes(blockBelow.name)) return false;
-    return (
-      this.isSolid(below) &&
-      this.isFullBlock(below) &&
-      this.isWalkable(node) &&
-      !this.isLava(node) &&
-      !this.isClimbable(below) &&
-      !this.isCarpetLike(below) &&
-      !this.isClimbable(below) &&
-      !this.isSafeLeaf(below)
-    );
+    for (let x = Math.floor(minX); x <= Math.floor(maxX - epsilon); x++) {
+      for (let z = Math.floor(minZ); z <= Math.floor(maxZ - epsilon); z++) {
+        for (let y = minBlockY; y <= maxBlockY; y++) {
+          const block = this.getBlock(
+            new DirectionalVec3(x, y, z, { x: 0, z: 0 }),
+          );
+          if (!block) continue;
+          if (
+            this.config.blocksToAvoid?.includes(block.name) &&
+            this.config.blocksToStayAway?.includes(block.name) &&
+            block.name?.includes("lava") &&
+            block.boundingBox !== "block"
+          ) {
+            continue;
+          }
+
+          for (const shape of this.getCollisionShapes(block)) {
+            const [minShapeX, , minShapeZ, maxShapeX, maxShapeY, maxShapeZ] =
+              shape;
+            const overlapsX =
+              minX < x + maxShapeX - epsilon && maxX > x + minShapeX + epsilon;
+            const overlapsZ =
+              minZ < z + maxShapeZ - epsilon && maxZ > z + minShapeZ + epsilon;
+            const surfaceY = y + maxShapeY;
+
+            if (
+              overlapsX &&
+              overlapsZ &&
+              Math.abs(surfaceY - node.y) <= epsilon
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  findStandablePosition(node, minY, maxY) {
+    const halfWidth = this.bot.physics?.playerHalfWidth ?? 0.3;
+    const minX = node.x - halfWidth;
+    const maxX = node.x + halfWidth;
+    const minZ = node.z - halfWidth;
+    const maxZ = node.z + halfWidth;
+    const epsilon = 1e-7;
+    const heights = new Set();
+    const minBlockY = Math.floor(minY) - 2;
+    const maxBlockY = Math.floor(maxY);
+
+    for (let x = Math.floor(minX); x <= Math.floor(maxX - epsilon); x++) {
+      for (let z = Math.floor(minZ); z <= Math.floor(maxZ - epsilon); z++) {
+        for (let y = minBlockY; y <= maxBlockY; y++) {
+          const block = this.getBlock(
+            new DirectionalVec3(x, y, z, { x: 0, z: 0 }),
+          );
+          for (const shape of this.getCollisionShapes(block)) {
+            const shapeMaxY = shape[4];
+            const surfaceY = y + shapeMaxY;
+            if (surfaceY >= minY - epsilon && surfaceY <= maxY + epsilon) {
+              heights.add(surfaceY);
+            }
+          }
+        }
+      }
+    }
+
+    for (const y of [...heights].sort((a, b) => b - a)) {
+      const position = new DirectionalVec3(
+        node.x,
+        y,
+        node.z,
+        node.dir ?? { x: 0, z: 0 },
+      );
+      if (this.isStandable(position)) return position;
+    }
+
+    return null;
   }
 
   isJumpable(node) {
@@ -492,23 +597,21 @@ class Move {
 
   isFullBlock(node) {
     const block = this.getBlock(node);
-    if (!block) return false;
-    if (block.name.includes("farmland")) return true;
-    if (block.name.includes("path")) return true;
-    if (block.name.includes("door")) return false;
-    if (block.name.includes("stair")) return true;
-    if (!block.shapes) return false;
-    if (block.shapes[0]?.length === 0) return false;
-    const maxY = block.shapes[0]?.[4];
-
-    return maxY === 1;
+    return this.getCollisionShapes(block).some(
+      ([minX, minY, minZ, maxX, maxY, maxZ]) =>
+        minX <= 0 &&
+        minY <= 0 &&
+        minZ <= 0 &&
+        maxX >= 1 &&
+        maxY >= 1 &&
+        maxZ >= 1,
+    );
   }
 
   // === Liquids & Misc ===
 
   isWater(node) {
-    const block = this.getBlock(node);
-    return block?.name === "water" || block?.name === "flowing_water";
+    return isWaterLikeBlock(this.getBlock(node));
   }
 
   isLava(node) {
@@ -743,20 +846,36 @@ function getCompatibleMoves(config) {
   return [...moveClasses].filter((move) => move.canRunWithConfig(config));
 }
 
-function getNeighbors2(node, config, manager, bot, end) {
+function getNeighbors2(node, config, nodemanager, bot, end, searchContext = null) {
   const neighborMap = new Map();
-  const sortedMoves = [...moveClasses].sort((a, b) => a.priority - b.priority);
 
-  for (const move of sortedMoves) {
-    move.setValues(bot, config, manager, node);
+  for (const move of moveClasses) {
+    move.setValues(bot, config, nodemanager, node, searchContext);
 
     move.virtualBlocks = new Map(node.virtualBlocks || []);
 
     const origin = node.worldPos;
     const generatedNeighbors = [];
-    move.generate(cardinalDirections, origin, generatedNeighbors, end, node);
+    try {
+      move.generate(cardinalDirections, origin, generatedNeighbors, end, node);
+    } finally {
+      move.searchContext = null;
+    }
 
     for (const neighbor of generatedNeighbors) {
+      if (
+        config.swimming &&
+        !neighbor.attributes?.swim &&
+        move.isWater(
+          new DirectionalVec3(neighbor.x, neighbor.y, neighbor.z, {
+            x: 0,
+            z: 0,
+          }),
+        )
+      ) {
+        continue;
+      }
+
       const hasBreaks = neighbor.attributes?.break?.length > 0;
       const hasPlaces = neighbor.attributes?.place?.length > 0;
 
@@ -780,7 +899,22 @@ function getNeighbors2(node, config, manager, bot, end) {
         neighbor.virtualBlocks = new Map(node.virtualBlocks || []);
       }
 
-      const key = `${neighbor.x},${neighbor.y},${neighbor.z}`;
+      const overlay = neighbor.virtualBlocks?.size
+        ? JSON.stringify(
+            [...neighbor.virtualBlocks.entries()].sort(([a], [b]) =>
+              a.localeCompare(b),
+            ),
+          )
+        : "";
+      const key = [
+        neighbor.x,
+        neighbor.y,
+        neighbor.z,
+        neighbor.attributes?.canStandOnTop ?? true,
+        Boolean(neighbor.attributes?.isCrawling),
+        neighbor.attributes?.place?.length ?? 0,
+        overlay,
+      ].join("|");
       const existing = neighborMap.get(key);
 
       if (!existing || neighbor.cost < existing.cost) {

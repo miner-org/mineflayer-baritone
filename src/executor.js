@@ -1,6 +1,6 @@
 const Vec3 = require("vec3").Vec3;
 const { Goal } = require("./goal");
-const { Cell } = require("./pathfinder");
+const { Cell, posHash } = require("./pathfinder");
 const {
   getController,
   simulateUntil,
@@ -11,6 +11,7 @@ const {
   angleDiff,
 } = require("./utils");
 const { PlayerState } = require("prismarine-physics");
+const { isWaterLikeBlock } = require("./water");
 
 const ALL_CONTROLS = [
   "forward",
@@ -52,6 +53,18 @@ class PathExecutor {
     this.partial = false;
     this.goal = null;
     this.pathOptions = null;
+    this.segmentType = "GOAL";
+    this.segmentReason = null;
+    this.frontierChunks = new Set();
+    this.frontierWaitingNode = null;
+    this.frontierState = null;
+    this.frontierTimer = null;
+    this.frontierRetryPromise = null;
+    this.stalledCycles = 0;
+    this.frontierCorrectionPromise = null;
+    this.nextPlanPromise = null;
+    this.nextPlanResult = null;
+    this.nextPlanController = null;
 
     this.placingState = false;
     this.placing = false;
@@ -86,6 +99,7 @@ class PathExecutor {
     this.params = {};
     this.handlingEnd = false;
     this.handlingStuck = false;
+    this.pathGeneration = 0;
 
     this.paused = false;
     this.running = false;
@@ -103,11 +117,13 @@ class PathExecutor {
         this._ticking = true;
         try {
           await this.tick();
+        } catch (error) {
+          this._failExecution(error);
         } finally {
           this._ticking = false;
         }
       }
-      setTimeout(loop, 20);
+      setTimeout(loop, 15);
     };
 
     loop();
@@ -140,25 +156,53 @@ class PathExecutor {
    *   targetGoal?: Goal,
    *   bestNode?: Cell,
    *   pathOptions?: object,
+   *   type?: "GOAL" | "SEGMENT" | "FAILURE" | "CANCELLED",
+   *   reason?: string,
+   *   frontierChunks?: Set<string>,
    * }} [options={}]
    * @returns {Promise<void>} Resolves when the full journey (including replans) completes.
    */
   setPath(path, options = {}) {
+    if (!Array.isArray(path)) {
+      throw new TypeError("Path must be an array.");
+    }
+
     const {
       partial = false,
       targetGoal = null,
       bestNode = null,
       pathOptions = null,
+      type = null,
+      reason = null,
+      frontierChunks = new Set(),
     } = options;
 
     this._startCompletionPromiseIfNeeded();
 
+    this._clearFrontierTimer();
+    this.nextPlanController?.abort();
+    this.nextPlanController = null;
+    this.nextPlanPromise = null;
+    this.nextPlanResult = null;
+    this.frontierCorrectionPromise = null;
+    this.pathGeneration++;
     this.path = path;
     this.currentIndex = 0;
-    this.partial = partial;
+    if (this.frontierWaitingNode) {
+      this.frontierWaitingNode = null;
+      this._setControlState("forward", false);
+      this._setControlState("jump", false);
+    }
+    this.climbingState = false;
+    this.segmentType = type ?? (partial ? "SEGMENT" : "GOAL");
+    this.segmentReason = reason;
+    this.partial = this.segmentType === "SEGMENT";
     this.goal = targetGoal;
     this.params.bestNode = bestNode;
     this.pathOptions = pathOptions;
+    this.frontierChunks = frontierChunks;
+    this.frontierState = null;
+    this.stalledCycles = 0;
     this.executing = true;
     this.handlingEnd = false;
     this.handlingStuck = false;
@@ -176,6 +220,11 @@ class PathExecutor {
 
   async tick() {
     if (!this.executing) return;
+    if (this.frontierWaitingNode) {
+      this._maintainFrontierWait();
+      return;
+    }
+    if (this.frontierState) return;
     if (this.handlingEnd) return;
     if (this.handlingStuck) return;
     if (this.closingDoorState) return;
@@ -201,6 +250,8 @@ class PathExecutor {
 
     const node = this.path[this.currentIndex];
 
+    if (this.segmentType === "SEGMENT") this._maybeStartPlanAhead();
+
     if (this._isActionBusy()) {
       this.stuckState.lastNodeTime = Date.now();
       return;
@@ -214,6 +265,10 @@ class PathExecutor {
       this._clearAllControls();
       this.interactingDoorState = false;
       this.interactingState = { active: false, block: null, oppened: false };
+      const nextNode = this.path[this.currentIndex];
+      if (!node.attributes?.ladder || !nextNode?.attributes?.ladder) {
+        this.climbingState = false;
+      }
 
       // Close doors/gates we just passed through.
       if (
@@ -243,13 +298,34 @@ class PathExecutor {
       return;
     }
 
+    if (this.bot.blockAt(node.worldPos) === null) {
+      this._clearAllControls();
+      this._enterFrontierWait(
+        new Set([
+          `${Math.floor(node.worldPos.x / 16)},${Math.floor(
+            node.worldPos.z / 16,
+          )}`,
+        ]),
+      );
+      return;
+    }
+
     this.updateStuckState();
     await this._executeMove(node);
   }
 
   updateStuckState() {
     if (this.climbingState?.phase === "climbing") return;
+    if (this.climbingState?.phase === "descending") {
+      const state = this.climbingState;
+      const y = this.bot.entity.position.y;
+      if (Math.abs(y - state.lastY) >= 0.05) {
+        state.lastY = y;
+        this.stuckState.lastNodeTime = Date.now();
+      }
+    }
     if (this.breakingState?.active) return;
+    if (this._isMinorBusy()) return;
 
     const elapsed = Date.now() - this.stuckState.lastNodeTime;
     if (elapsed >= this.ashfinder.config.stuckTimeout) {
@@ -259,93 +335,446 @@ class PathExecutor {
     }
   }
 
-  /**
-   * Externally-triggered replan (e.g. from a chunkColumnLoad event).
-   * Safe to call at any time — no-ops if already handling stuck/end or not executing.
-   */
-  triggerReplan() {
-    if (!this.executing || this.handlingStuck || this.handlingEnd) return;
+  triggerReplan(columnCorner) {
+    if (this.frontierState !== "WAIT_FRONTIER" || !columnCorner) return false;
+    const key = `${Math.floor(columnCorner.x / 16)},${Math.floor(
+      columnCorner.z / 16,
+    )}`;
+    if (!this.frontierChunks.has(key)) return false;
 
-    if (this.ashfinder.debug)
-      console.log("[PathExecutor] Replan triggered externally");
-
-    this.handlingStuck = true;
-    this.handleStuck();
+    this._clearFrontierTimer();
+    this.stalledCycles = 0;
+    this._retryFrontier("chunk");
+    return true;
   }
 
   async handleStuck() {
+    const generation = this.pathGeneration;
+    this.nextPlanController?.abort();
+    this._clearAllControls();
     try {
-      this._clearAllControls();
-      const newPath = await this._generateNextPath();
-      if (!newPath.success === false) {
-        // _generateNextPath returns { success: false } only on "no path"
-        if (this.ashfinder.debug)
-          console.log("[PathExecutor] No path found during replan");
+      const result = await this._generateNextPath();
+      if (!this.executing || generation !== this.pathGeneration) return;
+      if (result.type === "CANCELLED") {
+        this._failExecution(new Error("Path search was cancelled."));
         return;
       }
-      this.setPath(newPath.path, {
-        partial: newPath.status === "partial",
-        targetGoal: this.goal,
-        bestNode: newPath.bestNode,
-        pathOptions: this.pathOptions,
-      });
+      if (this._resultMakesProgress(result, this.bot.entity.position)) {
+        this._setSearchResult(result);
+      } else {
+        this._enterFrontierWait(result.frontierChunks);
+      }
     } catch (error) {
       console.error("[PathExecutor] Replan failed:", error);
+      this._failExecution(error);
     } finally {
-      this.stuckState = { stuck: false, lastNodeTime: Date.now() };
-      this.handlingStuck = false;
+      if (generation === this.pathGeneration) this.handlingStuck = false;
     }
   }
 
   async _onPathEnd() {
+    const generation = this.pathGeneration;
     try {
-      if (this.partial) {
-        this.partial = false;
-        const newPath = await this._generateNextPath();
-
-        if (newPath.success === false) {
-          if (this.ashfinder.debug)
-            console.log(
-              "[PathExecutor] Partial path exhausted with no continuation",
-            );
-          this.resetStates();
-          this._clearAllControls();
-          this._resolveCompletion();
-          this.executing = false;
-          return;
-        }
-
-        this.setPath(newPath.path, {
-          partial: newPath.status === "partial",
-          targetGoal: this.goal,
-          bestNode: newPath.bestNode,
-          pathOptions: this.pathOptions,
-        });
-      } else {
+      if (this.segmentType === "GOAL") {
         this._clearAllControls();
         this.resetStates();
         this._resolveCompletion();
         this.executing = false;
+        return;
       }
+
+      if (this.nextPlanPromise) {
+        this._holdAtCurrentPosition();
+        await this.nextPlanPromise;
+        if (!this.executing || generation !== this.pathGeneration) return;
+      }
+
+      if (
+        this.segmentType === "SEGMENT" &&
+        !this.nextPlanPromise &&
+        !this.nextPlanResult &&
+        this.segmentReason === "TIMEOUT"
+      ) {
+        this._holdAtCurrentPosition();
+        const continuation = await this._generateNextPath();
+        if (!this.executing || generation !== this.pathGeneration) return;
+        if (continuation.type === "CANCELLED") {
+          throw new Error("Continuation search was cancelled.");
+        }
+        if (
+          this._resultMakesProgress(continuation, this.bot.entity.position) &&
+          this._resultStartsAt(continuation, this.bot.entity.position)
+        ) {
+          this._setSearchResult(continuation);
+          return;
+        }
+        this._enterFrontierWait(continuation.frontierChunks);
+        return;
+      }
+
+      const result = this.nextPlanResult;
+      this.nextPlanResult = null;
+      if (result?.error) throw result.error;
+      if (result?.type === "CANCELLED") {
+        throw new Error("Plan-ahead search was cancelled.");
+      }
+      if (
+        result &&
+        this._resultMakesProgress(result, this.bot.entity.position) &&
+        this._resultStartsAt(result, this.bot.entity.position)
+      ) {
+        this._setSearchResult(result);
+        return;
+      }
+
+      this._enterFrontierWait(result?.frontierChunks ?? this.frontierChunks);
+    } catch (error) {
+      console.error("[PathExecutor] Path completion failed:", error);
+      this._failExecution(error);
     } finally {
-      this.handlingEnd = false;
+      if (generation === this.pathGeneration) this.handlingEnd = false;
     }
   }
 
-  /**
-   * @returns {Promise<{ success: false } | { path: Cell[], status: string, bestNode?: Cell }>}
-   */
-  async _generateNextPath() {
-    const newPath = await this.ashfinder.generatePath(
-      this.goal,
-      this.pathOptions,
-    );
+  async _generateNextPath(options = {}) {
+    return this.ashfinder.generatePath(this.goal, {
+      ...this.pathOptions,
+      ...options,
+    });
+  }
 
-    if (newPath.status === "no path") {
-      return { success: false, reason: "no path" };
+  _maybeStartPlanAhead() {
+    if (
+      this.nextPlanPromise ||
+      this.nextPlanResult ||
+      this.segmentType !== "SEGMENT" ||
+      !this.path.length
+    ) {
+      return;
     }
 
-    return newPath;
+    const remainingTicks = (this.path.length - this.currentIndex) * 10;
+    if (remainingTicks > (this.ashfinder.config.planAheadTicks ?? 150)) return;
+
+    const startNode = this.path[this.path.length - 1];
+    const controller = new AbortController();
+    const generation = this.pathGeneration;
+    const promise = this._generateNextPath({
+      startNode,
+      preferredPath: this.path,
+      signal: controller.signal,
+    });
+    this.nextPlanController = controller;
+    this.nextPlanPromise = promise;
+
+    promise
+      .then((result) => {
+        if (
+          !this.executing ||
+          generation !== this.pathGeneration ||
+          this.nextPlanPromise !== promise
+        ) {
+          return;
+        }
+        this.nextPlanPromise = null;
+        this.nextPlanController = null;
+        this.nextPlanResult = result;
+        this._trySplicePlan(result);
+      })
+      .catch((error) => {
+        if (!this.executing || generation !== this.pathGeneration) return;
+        console.error("[PathExecutor] Plan-ahead search failed:", error);
+        this.nextPlanPromise = null;
+        this.nextPlanController = null;
+        this.nextPlanResult = {
+          type: "FAILURE",
+          reason: "SEARCH_ERROR",
+          error,
+          path: [],
+          frontierChunks: this.frontierChunks,
+        };
+      });
+  }
+
+  _trySplicePlan(result) {
+    if (
+      !["GOAL", "SEGMENT"].includes(result.type) ||
+      !this._resultMakesProgress(result, result.path[0]?.worldPos)
+    ) {
+      return false;
+    }
+
+    const nextPath = result.path ?? [];
+    if (!nextPath.length) return false;
+
+    if (this.currentIndex >= this.path.length) {
+      if (!this._resultStartsAt(result, this.bot.entity.position)) return false;
+      this._setSearchResult(result);
+      return true;
+    }
+
+    const currentIndexes = new Map();
+    for (let index = this.currentIndex; index < this.path.length; index++) {
+      const key = posHash(this.path[index].worldPos);
+      if (!currentIndexes.has(key)) currentIndexes.set(key, index);
+    }
+
+    for (let nextIndex = 1; nextIndex < nextPath.length; nextIndex++) {
+      const currentIndex = currentIndexes.get(posHash(nextPath[nextIndex].worldPos));
+      if (currentIndex === undefined) continue;
+
+      this.path = [
+        ...this.path.slice(0, currentIndex + 1),
+        ...nextPath.slice(nextIndex + 1),
+      ];
+      this._adoptResultMetadata(result);
+      this.nextPlanResult = null;
+      return true;
+    }
+
+    const oldEnd = this.path[this.path.length - 1];
+    if (posHash(nextPath[0].worldPos) !== posHash(oldEnd.worldPos)) return false;
+    const oldEndIndex = this.path.length - 1;
+    if (oldEndIndex < this.currentIndex) return false;
+
+    this.path = [...this.path, ...nextPath.slice(1)];
+    this._adoptResultMetadata(result);
+    this.nextPlanResult = null;
+    return true;
+  }
+
+  _adoptResultMetadata(result) {
+    this.segmentType = result.type;
+    this.segmentReason = result.reason ?? null;
+    this.partial = result.type === "SEGMENT";
+    this.frontierChunks = result.frontierChunks ?? new Set();
+    this.stalledCycles = 0;
+  }
+
+  _setSearchResult(result) {
+    this.setPath(result.path, {
+      type: result.type,
+      reason: result.reason,
+      targetGoal: this.goal,
+      pathOptions: this.pathOptions,
+      frontierChunks: result.frontierChunks,
+    });
+  }
+
+  _resultMakesProgress(result, startPosition) {
+    if (result.type === "GOAL") return result.path?.length > 0;
+    if (result.type !== "SEGMENT" || !result.path?.length || !startPosition) {
+      return false;
+    }
+    const endPosition = result.path[result.path.length - 1].worldPos;
+    return (
+      endPosition.distanceTo(this.goal.getPosition()) + 0.25 <
+      startPosition.distanceTo(this.goal.getPosition())
+    );
+  }
+
+  _resultStartsAt(result, position) {
+    const startNode = result.path?.[0];
+    return Boolean(
+      startNode &&
+        startNode.worldPos.distanceTo(position) <= 1.5,
+    );
+  }
+
+  _enterFrontierWait(frontierChunks = new Set()) {
+    this.nextPlanController?.abort();
+    this.nextPlanController = null;
+    this.nextPlanPromise = null;
+    this.nextPlanResult = null;
+    this.frontierChunks = new Set(frontierChunks ?? []);
+    this.frontierState = "WAIT_FRONTIER";
+    this.handlingEnd = false;
+    this.handlingStuck = false;
+    this.frontierCorrectionPromise = null;
+    this._holdAtCurrentPosition();
+    this._scheduleFrontierWatchdog();
+
+    if ([...this.frontierChunks].some((key) => this._isChunkLoaded(key))) {
+      this._clearFrontierTimer();
+      this._retryFrontier("already-loaded");
+    }
+  }
+
+  _holdAtCurrentPosition() {
+    this._clearAllControls();
+    const position = this.bot.entity.position.clone();
+    const surfaceNode = {
+      worldPos: position,
+      attributes: { safeToHold: true, swim: true },
+    };
+    if (this._isSafeSurfaceHandoff(surfaceNode, position)) {
+      this.frontierWaitingNode = surfaceNode;
+      this._setControlState("jump", true);
+    } else {
+      this.frontierWaitingNode = null;
+    }
+  }
+
+  _scheduleFrontierWatchdog() {
+    this._clearFrontierTimer();
+    this.frontierTimer = setTimeout(() => {
+      if (this.frontierState !== "WAIT_FRONTIER") return;
+      this.stalledCycles++;
+      if (this.stalledCycles >= (this.ashfinder.config.maxStalledCycles ?? 5)) {
+        this._failExecution(new Error("FRONTIER_STALLED"));
+        return;
+      }
+      this._retryFrontier("watchdog");
+    }, this.ashfinder.config.frontierWatchdogMs ?? 10_000);
+  }
+
+  _clearFrontierTimer() {
+    if (this.frontierTimer) clearTimeout(this.frontierTimer);
+    this.frontierTimer = null;
+  }
+
+  _isChunkLoaded(key) {
+    const [chunkX, chunkZ] = key.split(",").map(Number);
+    return (
+      this.bot.blockAt(
+        new Vec3(
+          chunkX * 16,
+          Math.floor(this.bot.entity.position.y),
+          chunkZ * 16,
+        ),
+      ) !== null
+    );
+  }
+
+  async _retryFrontier(trigger) {
+    if (
+      this.frontierState !== "WAIT_FRONTIER" ||
+      this.frontierRetryPromise ||
+      !this.executing
+    ) {
+      return;
+    }
+
+    this._clearFrontierTimer();
+    this.frontierState = "PLANNING";
+    const startPosition = this.bot.entity.position.clone();
+    const promise = this._generateNextPath();
+    this.frontierRetryPromise = promise;
+    try {
+      const result = await promise;
+      if (!this.executing || this.frontierRetryPromise !== promise) return;
+      this.frontierRetryPromise = null;
+      if (result.type === "CANCELLED") {
+        this._failExecution(new Error("Frontier search was cancelled."));
+        return;
+      }
+
+      this.frontierChunks = result.frontierChunks ?? new Set();
+      if (this._resultMakesProgress(result, startPosition)) {
+        this.stalledCycles = 0;
+        this._setSearchResult(result);
+        return;
+      }
+
+      if (this.ashfinder.debug) {
+        console.log(
+          `[PathExecutor] Frontier retry (${trigger}) made no progress`,
+        );
+      }
+      this._enterFrontierWait(this.frontierChunks);
+    } catch (error) {
+      if (!this.executing || this.frontierRetryPromise !== promise) return;
+      this.frontierRetryPromise = null;
+      this._failExecution(error);
+    }
+  }
+
+  _isSafeSurfaceHandoff(node, position = node?.worldPos) {
+    if (!position) return false;
+    const feet = this.bot.blockAt(position);
+    const below = this.bot.blockAt(position.offset(0, -1, 0));
+    const head = this.bot.blockAt(position.offset(0, 1, 0));
+    if (!(
+      feet?.boundingBox === "empty" &&
+      below?.name === "water" &&
+      (below.getProperties?.()?.level ?? 0) === 0 &&
+      feet.name !== "bubble_column" &&
+      below.name !== "bubble_column" &&
+      head?.boundingBox !== "block" &&
+      head &&
+      head.name !== "bubble_column" &&
+      !isWaterLikeBlock(head)
+    )) {
+      return false;
+    }
+
+    return [
+      position.offset(1, 0, 0),
+      position.offset(-1, 0, 0),
+      position.offset(0, 0, 1),
+      position.offset(0, 0, -1),
+    ].every((adjacent) => {
+      const block = this.bot.blockAt(adjacent);
+      return block && !block.name?.includes("lava");
+    });
+  }
+
+  _maintainFrontierWait() {
+    const position = this.bot.entity.position;
+    if (
+      position.distanceTo(this.frontierWaitingNode.worldPos) > 1.5 ||
+      !this._isSafeSurfaceHandoff(this.frontierWaitingNode, position)
+    ) {
+      this._failExecution(
+        new Error("Surface handoff became unsafe while waiting for chunks."),
+      );
+      return;
+    }
+
+    const dx = this.frontierWaitingNode.worldPos.x - position.x;
+    const dz = this.frontierWaitingNode.worldPos.z - position.z;
+    if (Math.hypot(dx, dz) > 0.15) {
+      if (!this.frontierCorrectionPromise) {
+        const generation = this.pathGeneration;
+        const waitingNode = this.frontierWaitingNode;
+        const correction = this.bot
+          .lookAt(
+            new Vec3(
+              this.frontierWaitingNode.worldPos.x,
+              position.y,
+              this.frontierWaitingNode.worldPos.z,
+            ),
+            true,
+          )
+          .then(() => {
+            if (
+              generation === this.pathGeneration &&
+              this.frontierState === "WAIT_FRONTIER" &&
+              this.frontierWaitingNode === waitingNode
+            ) {
+              this._setControlState("forward", true);
+            }
+          })
+          .catch((error) => {
+            if (
+              generation === this.pathGeneration &&
+              this.frontierState === "WAIT_FRONTIER" &&
+              this.frontierWaitingNode === waitingNode
+            ) {
+              this._failExecution(error);
+            }
+          })
+          .finally(() => {
+            if (this.frontierCorrectionPromise === correction) {
+              this.frontierCorrectionPromise = null;
+            }
+          });
+        this.frontierCorrectionPromise = correction;
+      }
+    } else {
+      this._setControlState("forward", false);
+    }
+    this._setControlState("jump", true);
   }
 
   _resolveCompletion() {
@@ -366,6 +795,23 @@ class PathExecutor {
         this._clearCompletion();
       }
     }
+  }
+
+  _failExecution(error) {
+    this._clearFrontierTimer();
+    this.nextPlanController?.abort();
+    this.frontierWaitingNode = null;
+    this.frontierState = null;
+    this.frontierRetryPromise = null;
+    this.frontierCorrectionPromise = null;
+    const failure = error instanceof Error ? error : new Error(String(error));
+    this.executing = false;
+    this.handlingEnd = false;
+    this.handlingStuck = false;
+    this.pathGeneration++;
+    this._rejectCompletion(failure);
+    this._clearAllControls();
+    this.resetStates();
   }
 
   _clearCompletion() {
@@ -431,6 +877,7 @@ class PathExecutor {
         await this._placeBlock(node);
         this.placedNodes.add(node.worldPos.toString());
       }
+      if (this.ashfinder.debug) console.log("Sprint jump!");
       await this._sprintJump(node);
     } else if (attr.nJump) {
       if (
@@ -445,11 +892,12 @@ class PathExecutor {
       if (this.breakingState?.active) return;
 
       if (attr.stair) this._walkTo(node.worldPos);
-      else await this._simpleJump(node);
+      if (this.ashfinder.debug) console.log("walk jump!");
+      await this._simpleJump(node);
     } else if (attr.ladder) {
-      if (attr.descend) this._startClimbDown(node);
+      if (attr.descend) await this._startClimbDown(node);
       else if (attr.enter) this._walkTo(node.worldPos);
-      else this._startClimb(node);
+      else await this._startClimb(node);
     } else if (
       attr.interact &&
       !this.interactingTrapdoorState &&
@@ -469,7 +917,7 @@ class PathExecutor {
         this._clearAllControls();
       }
     } else if (attr.isFlying) {
-      if (!this.isFlying) await this._startPacketFly();
+      // if (!this.isFlying) await this._startPacketFly();
       await this._flyTo(node);
     } else if (attr.scaffoldingEnter) {
       await this._enterScaffolding(node);
@@ -523,7 +971,6 @@ class PathExecutor {
 
       if (attr.break?.length > 0) {
         await this._handleBreakingBlocks(node);
-        if (attr.down) return;
       }
       if (attr.crouch) this._setControlState("sneak", true);
       if (this.breakingState?.active) return;
@@ -618,6 +1065,11 @@ class PathExecutor {
       this.toweringState.active ||
       this.interactingTrapdoorState
     );
+  }
+
+  _isMinorBusy() {
+    const current = this.path[this.currentIndex];
+    return current && current.attributes.dive;
   }
 
   /**
@@ -846,7 +1298,7 @@ class PathExecutor {
     const pos = this.bot.entity.position;
     const headBlock = this.bot.blockAt(pos.offset(0, 1, 0));
     const bodyBlock = this.bot.blockAt(pos);
-    return headBlock?.name === "water" || bodyBlock?.name === "water";
+    return isWaterLikeBlock(headBlock) || isWaterLikeBlock(bodyBlock);
   }
 
   /** @param {Cell} node */
@@ -875,7 +1327,8 @@ class PathExecutor {
 
     const headBlock = bot.blockAt(pos.offset(0, 1, 0));
     const bodyBlock = bot.blockAt(pos);
-    const atSurface = headBlock?.name === "air" && bodyBlock?.name === "water";
+    const atSurface =
+      headBlock?.name === "air" && isWaterLikeBlock(bodyBlock);
 
     if (attr.up || yDiff > 0.3) {
       this._setControlState("jump", true);
@@ -917,7 +1370,10 @@ class PathExecutor {
     const { yaw } = getLookAngles(eyePos, to.offset(0, 1.5, 0));
     await bot.look(yaw, 0, true);
 
-    if (Math.abs(angleDiff(bot.entity.yaw, yaw)) > 0.01) return;
+    if (Math.abs(angleDiff(bot.entity.yaw, yaw)) > 0.01) {
+      this._clearAllControls();
+      return;
+    }
 
     if (!this.jumpState) {
       this._clearAllControls();
@@ -999,11 +1455,16 @@ class PathExecutor {
       return;
     }
 
-    if (this.jumpState?.jumped && this.jumpState?.done) return;
+    if (this.jumpState?.jumped && this.jumpState?.done) {
+      this._clearAllControls();
+      return;
+    }
 
     if (!this.jumpState) {
       if (this.ashfinder.debug && !this._canReachJumpTarget(from, to, true)) {
         console.warn("[PathExecutor] Sprint jump sim failed — we do not ball");
+        this._clearAllControls();
+        this.jumpState = null;
         return;
       }
 
@@ -1038,6 +1499,9 @@ class PathExecutor {
 
         if (this.ashfinder.debug)
           console.log("[PathExecutor] Sprint jump triggered");
+      } else {
+        this.jumpState = null;
+        return;
       }
     }
 
@@ -1059,11 +1523,26 @@ class PathExecutor {
     const bot = this.bot;
     const target = this._getLadderLookAtPos(node);
 
-    if (!this.climbingState) this.climbingState = { lookedAtTarget: false };
+    let state = this.climbingState;
+    if (
+      !state ||
+      state.direction !== "up" ||
+      state.target?.x !== target.x ||
+      state.target?.z !== target.z
+    ) {
+      state = {
+        phase: "aligning",
+        direction: "up",
+        target: target.clone(),
+      };
+      this.climbingState = state;
+      this._clearAllControls();
+      await bot.lookAt(target.offset(0, 1, 0), true);
+      if (this.climbingState !== state) return;
+      state.phase = "climbing";
+    }
 
-    bot.lookAt(target.offset(0, 1, 0), true);
-    await bot.waitForTicks(5);
-    this._setControlState("forward", true);
+    this._setControlState("jump", true);
   }
 
   /** @param {Cell} node @returns {Vec3} */
@@ -1084,31 +1563,50 @@ class PathExecutor {
   }
 
   /** @param {Cell} node */
-  _startClimbDown(node) {
+  async _startClimbDown(node) {
     const bot = this.bot;
     const target = node.attributes.enterTarget ?? node.worldPos;
-
-    if (!this.climbingState) {
-      this.climbingState = { phase: "positioning", target: target.clone() };
+    let state = this.climbingState;
+    if (
+      !state ||
+      state.direction !== "down" ||
+      state.target?.x !== target.x ||
+      state.target?.y !== target.y ||
+      state.target?.z !== target.z
+    ) {
+      state = {
+        phase: "positioning",
+        direction: "down",
+        target: target.clone(),
+        lookedAtPosition: false,
+      };
+      this.climbingState = state;
+      this._clearAllControls();
     }
 
     const pos = bot.entity.position;
     const dx = Math.abs(pos.x - target.x);
     const dz = Math.abs(pos.z - target.z);
 
-    if (this.climbingState.phase === "positioning") {
+    if (state.phase === "positioning") {
       if (dx > 0.25 || dz > 0.25) {
-        bot.lookAt(target, true);
+        if (!state.lookedAtPosition) {
+          await bot.lookAt(target.offset(0, 1, 0), true);
+          if (this.climbingState !== state) return;
+          state.lookedAtPosition = true;
+        }
+        this._setControlState("sneak", false);
         this._setControlState("forward", true);
         return;
       }
 
-      this._setControlState("forward", false);
-      this.climbingState.phase = "descending";
+      state.phase = "descending";
+      state.lastY = pos.y;
+      this.stuckState.lastNodeTime = Date.now();
     }
 
-    if (this.climbingState.phase === "descending") {
-      bot.lookAt(target.offset(0, -1, 0), true);
+    if (state.phase === "descending") {
+      this._clearAllControls();
     }
   }
 
@@ -1158,8 +1656,6 @@ class PathExecutor {
 
   /** @param {Cell} node */
   async _flyTo(node) {
-    if (!this.isFlying || !this.elytraFlyingState.active) return;
-
     const stable = this._hoverAt(node.worldPos.clone(), {
       stiffness: 0.4,
       damping: 0.65,
@@ -1435,8 +1931,8 @@ class PathExecutor {
 
     let edgeThreshold = 0.15;
     if (diagonal) edgeThreshold = 0.4;
-    if (up) edgeThreshold = 0.1;
-    if (up && diagonal) edgeThreshold = 0.3;
+    if (up) edgeThreshold = 0.16;
+    if (up && diagonal) edgeThreshold = 0.4;
 
     const minX = from.x;
     const maxX = from.x + 1;
@@ -1504,6 +2000,12 @@ class PathExecutor {
     const target = node.worldPos.clone();
 
     if (this.ashfinder.debug) {
+      const dir = target.minus(pos).normalize();
+      const frontPos = pos.offset(dir.x, 0, dir.z).floored();
+
+      const front = this.bot.blockAt(frontPos);
+      console.log(`Block in front: ${front.name}:${front.position}`);
+
       console.log(`[PathExecutor] Reach check → bot:${pos} target:${target}`);
     }
 
@@ -1531,26 +2033,7 @@ class PathExecutor {
       return dx < 0.5 && dz < 0.5 && dy < 0.6;
     }
 
-    // Compute Y offset based on block type.
-    let yOffset = 0;
-    if (blockName === "farmland" || blockName.includes("path")) {
-      yOffset = 0.9375;
-    } else if (
-      blockName.includes("fence") ||
-      (blockName.includes("wall") &&
-        !blockName === "wall_torch" &&
-        !blockName.includes("sign"))
-    ) {
-      yOffset = 1.5;
-    } else if (blockName === "soul_sand") {
-      yOffset = 0.875;
-    } else if (blockName === "carpet") {
-      yOffset = 0.0625;
-    } else if (blockName === "snow") {
-      yOffset = 0.125;
-    }
-
-    const topOfBlockY = node.worldPos.y + yOffset;
+    const topOfBlockY = node.worldPos.y;
     const dx = Math.abs(pos.x - target.x);
     const dy = Math.abs(pos.y - topOfBlockY);
     const dz = Math.abs(pos.z - target.z);
@@ -1560,7 +2043,7 @@ class PathExecutor {
         node.attributes?.sJump) ??
       false;
 
-    let hThresh = jump ? 0.6 : 0.25;
+    let hThresh = jump ? 0.6 : 0.2;
     if (node.attributes.scaffolding) hThresh = 0.7;
     // Enter nodes must be tight-centred so the next Up/Down phase starts clean.
     if (node.attributes.scaffoldingEnter) hThresh = 0.3;
@@ -1592,6 +2075,16 @@ class PathExecutor {
   /** @param {string} [reason="death"] */
   stop(reason = "death") {
     this.executing = false;
+    this._clearFrontierTimer();
+    this.nextPlanController?.abort();
+    this.frontierWaitingNode = null;
+    this.frontierState = null;
+    this.frontierRetryPromise = null;
+    this.frontierCorrectionPromise = null;
+    this.pathGeneration++;
+    this._rejectCompletion(
+      reason instanceof Error ? reason : new Error(String(reason)),
+    );
     this.placedNodes.clear();
     this._clearAllControls();
     this.jumpState = null;

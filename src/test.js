@@ -24,7 +24,7 @@ const bot = mineflayer.createBot({
 });
 
 // bot.loadPlugin(inject);
-inject(bot, { useCustomPhysics: true });
+inject(bot, { useCustomPhysics: false });
 // bot.loadPlugin(elytrafly);
 
 let endPos;
@@ -32,13 +32,17 @@ let pathExecutor;
 bot.once("spawn", async () => {
   await bot.waitForChunksToLoad();
   bot.chat("hi");
+  // bot.physics.playerHalfWidth = 0.30000003
+  // bot.physics.playerHeight = 1.80000018
   bot.ashfinder.debug = true;
   bot.ashfinder.config.expertimentalMoves = true;
-  pathExecutor = new PathExecutor(bot);
 
-  // bot.ashfinder.enableBreaking();
+  bot.chat("/gamerule sendCommandFeedback false");
+
+  bot.ashfinder.enableBreaking();
   bot.ashfinder.enablePlacing();
   // bot.ashfinder.enableFlight();
+  // bot.ashfinder.greedy = true;
   bot.ashfinder.config.debugMoves = true;
 
   bot.on("chat", async (username, message) => {
@@ -55,20 +59,28 @@ bot.once("spawn", async () => {
     }
 
     if (command === "f!test") {
-      // const boat = bot.nearestEntity(ent => ent.name.includes("boat"))
-      // console.log(boat)
-      // await bot.activateEntity(boat)
-
-      // const x = parseInt(args[0]);
-      // const y = parseInt(args[1]);
-      // const z = parseInt(args[2]);
-      // endPos = new Vec3(x, y, z);
+      const x = parseInt(args[0]);
+      const y = parseInt(args[1]);
+      const z = parseInt(args[2]);
+      const endPos = new Vec3(x, y, z);
 
       // bot.creative.startFlying();
 
-      // const goal = new GoalExact(endPos, 1);
+      const goal = new GoalExact(endPos, 1);
 
-      // await bot.ashfinder.gotoSmart(goal);
+      await bot.ashfinder.goto(goal);
+    }
+
+    if (command === "f!come") {
+      const player = bot.players[username];
+
+      if (!player?.entity) return;
+
+      const pos = player.entity.position.floored();
+
+      const goal = new GoalNear(pos, 1);
+
+      await bot.ashfinder.goto(goal);
     }
 
     if (command === "f!find") {
@@ -206,7 +218,7 @@ bot.once("spawn", async () => {
 
       if (!block) return console.log("FIck");
 
-      const goal = new GoalNearAvoid(block.position, 1);
+      const goal = new GoalNearAvoid(block.position, 3);
       await bot.ashfinder.goto(goal);
     }
   });

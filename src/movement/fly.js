@@ -43,9 +43,7 @@ class MoveFlyUp extends Move {
       targetNode.attributes.flyDirection = "up";
       targetNode.attributes.canStandOnTop = false;
       targetNode.attributes.name = this.name;
-      neighbors.push(
-        this.makeMovement(targetNode, this.COST_UP + this.COST_FLY),
-      );
+      neighbors.push(this.makeMovement(targetNode, this.COST_FLY));
     }
   }
 }
@@ -67,9 +65,7 @@ class MoveFlyDown extends Move {
       targetNode.attributes.flyDirection = "down";
       targetNode.attributes.canStandOnTop = false;
       targetNode.attributes.name = this.name;
-      neighbors.push(
-        this.makeMovement(targetNode, this.COST_FALL + this.COST_FLY),
-      );
+      neighbors.push(this.makeMovement(targetNode, this.COST_FLY));
     }
   }
 }
@@ -78,18 +74,18 @@ class MoveFlyLand extends Move {
   generate(cardinalDirections, origin, neighbors) {
     if (!this.config.fly) return;
 
+    for (const dir of cardinalDirections) {
+      this.origin = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
+      const node = this.origin.forward(1);
+      this.addNeighbors(neighbors, node, false);
+    }
+
     this.origin = new DirectionalVec3(origin.x, origin.y, origin.z, {
       x: 0,
       z: 0,
     });
     const down = this.origin.offset(0, -1, 0);
     this.addNeighbors(neighbors, down, true);
-
-    for (const dir of cardinalDirections) {
-      this.origin = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
-      const node = this.origin.forward(1);
-      this.addNeighbors(neighbors, node, false);
-    }
   }
 
   addNeighbors(neighbors, targetNode, isStraightDown) {

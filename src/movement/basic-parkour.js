@@ -7,11 +7,8 @@ class MoveForwardParkour extends Move {
 
     for (const dir of cardinalDirections) {
       const originVec = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
-      // console.log(originVec);
 
       if (this.isWater(originVec)) continue;
-
-      // console.log("d")
 
       this.addNeighbors(neighbors, originVec);
     }
@@ -34,56 +31,63 @@ class MoveForwardParkour extends Move {
 
     for (let distance = minDistance; distance <= maxDistance; distance++) {
       const landingNode = start.forward(distance);
-      const standingNode = landingNode.down(1);
-
-      // Must land exactly same height
-      if (landingNode.y !== originVec.y) continue;
-      if (standingNode.y !== originVec.y - 1) continue;
+      const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
 
       // Broken or unsafe landing
+      let placeBlock = null;
       if (!this.isStandable(landingNode)) {
-        const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
+        let canScaffold = false;
+        if (canPlace) {
+          const down = landingNode.down(1);
 
-        const down = landingNode.down(1);
+          canScaffold =
+            this.isAir(down) &&
+            this.isAir(down.down(1)) &&
+            canPlace &&
+            this.canPlaceBlock(down) &&
+            !this.manager.isAreaMarkedNode(down) &&
+            this.canAffordPlacement(1) &&
+            distance > 2;
+        }
 
-        const canScaffold =
-          this.isAir(down) &&
-          this.isAir(down.down(1)) &&
-          canPlace &&
-          this.canPlaceBlock(down) &&
-          !this.manager.isAreaMarkedNode(down) &&
-          this.canAffordPlacement(1) &&
-          distance > 2;
+        if (!canScaffold) return;
 
-        if (!canScaffold) continue;
+        placeBlock = landingNode.down(1);
       }
 
-      // Check gap clearance
-      const bodyClear = [];
-      const feetGap = [];
-
+      // Check gap clearance — verify every point along the path;
+      // fail this distance entirely if any step is blocked or if
+      // there's actually solid ground the whole way (no real gap).
+      let pathBlocked = false;
+      let hasRealGap = false;
       let last = originVec;
 
       for (let i = 1; i <= distance; i++) {
         const forward = last.forward(1);
 
-        if (!this.isWalkable(forward)) break;
-        if (forward.y !== originVec.y) break;
+        if (forward.y !== originVec.y) {
+          pathBlocked = true;
+          break;
+        }
 
-        bodyClear.push(forward.up(1));
-        feetGap.push(forward.down(1));
+        const feet = forward;
+
+        if (!this.isWalkable(feet)) {
+          pathBlocked = true;
+          break;
+        }
+
+        // The ground beneath this step must actually be missing —
+        // otherwise this is just flat ground and walking is better.
+        if (!this.hasSupport(forward)) {
+          hasRealGap = true;
+        }
 
         last = forward;
       }
 
-      // Must be actual gap (air/water only)
-      if (!feetGap.every((node) => this.isAir(node) || this.isWater(node)))
-        continue;
-
-      // Body clearance must be fully walkable
-      if (!bodyClear.every((node) => this.isWalkable(node))) continue;
-
-      // console.log("Parkour", distance);
+      if (pathBlocked) continue;
+      if (!hasRealGap) continue; // no actual gap, walking would suffice
 
       // Valid Parkour
       const parkourNode = landingNode.clone();
@@ -98,10 +102,11 @@ class MoveForwardParkour extends Move {
         originVec,
       };
 
-      if (this.isAir(landingNode.down(1))) {
-        parkourNode.attributes.place = [landingNode.clone().down(1)];
+      if (placeBlock) {
+        parkourNode.attributes.place = [placeBlock.clone()];
         parkourNode.attributes.cost += this.COST_PLACE;
       }
+
       neighbors.push(
         this.makeMovement(parkourNode, parkourNode.attributes.cost),
       );
@@ -119,7 +124,8 @@ class MoveForwardParkourUp extends Move {
     for (const dir of cardinalDirections) {
       const originVec = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
 
-      if (!this.isWalkable(originVec) && !this.isAir(originVec.up(1))) continue; //dont fucknig know hwy this happens
+      if (!this.isWalkable(originVec)) break; //dont fucknig know hwy this happens
+      if (!this.isCellClear(originVec.up(2))) break;
 
       if (this.isWater(originVec)) continue;
       this.addNeighbors(neighbors, originVec);
@@ -162,7 +168,7 @@ class MoveForwardParkourUp extends Move {
       for (let i = 1; i <= distance; i++) {
         const forward = last.forward(1);
 
-        bodyClear.push(forward.up(1)); // head/body space
+        bodyClear.push(forward);
         feetGap.push(forward.down(1)); // gap under feet
         last = forward;
       }
@@ -214,45 +220,90 @@ class MoveForwardParkourDown extends Move {
   addNeighbors(neighbors, originVec) {
     if (!this.isStandable(originVec)) return;
     const minDistance = 1;
-    const maxDistance = 2; // small parkour forward
+    const maxDistance = 4; // small parkour forward
 
     const start = originVec.forward(1);
     if (!this.isWalkable(start)) return;
 
     for (let distance = minDistance; distance <= maxDistance; distance++) {
-      const landingNode = start.forward(distance).down(1); // step down 1
-      const standingNode = landingNode.down(1); // block under feet
+      const landingXZ = start.forward(distance);
 
-      if (!this.isStandable(landingNode)) continue;
+      if (!this.isWalkable(landingXZ)) continue;
 
-      const bodyClear = [];
-      const feetGap = [];
+      // Scan downward from the landing column to find where we'd land,
+      // same maxFallDist approach as MoveForwardDown.
+      const maxFall = this.config.maxFallDist ?? 3;
+      let landingNode = this.findStandablePosition(
+        landingXZ,
+        originVec.y - maxFall,
+        originVec.y,
+      );
+      let fallDistance = landingNode ? originVec.y - landingNode.y : 0;
+      let below = null;
+      let willPlace = false;
+
+      if (!landingNode) {
+        below = landingXZ.down(1);
+        while (fallDistance < maxFall && this.isAir(below)) {
+          fallDistance++;
+          below = below.down(1);
+        }
+
+        const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
+        if (
+          this.isAir(below) &&
+          canPlace &&
+          this.canPlaceBlock(below) &&
+          this.canAffordPlacement(1)
+        ) {
+          willPlace = true;
+          landingNode = below.up(1);
+        } else {
+          continue;
+        }
+      }
+
+      if (fallDistance < 1) continue;
+
+      // Validate the flat horizontal sweep before the drop.
+      let pathBlocked = false;
       let last = originVec;
 
       for (let i = 1; i <= distance; i++) {
         const forward = last.forward(1);
-        if (forward.y !== originVec.y) break; // must stay flat until final drop
 
-        bodyClear.push(forward.up(1)); // head/body space
-        feetGap.push(forward.down(2)); // gap under feet
+        if (forward.y !== originVec.y) {
+          pathBlocked = true;
+          break;
+        }
+
+        if (!this.isWalkable(forward)) {
+          pathBlocked = true;
+          break;
+        }
+
         last = forward;
       }
 
-      // must have actual gap (air/water)
-      if (!feetGap.every((n) => this.isWalkable(n) || this.isWater(n)))
-        continue;
-      if (!bodyClear.every((n) => this.isWalkable(n))) continue;
+      if (pathBlocked) continue;
 
       const parkourNode = landingNode.clone();
       parkourNode.attributes = {
         name: this.name,
-        cost: this.COST_PARKOUR * distance + this.COST_FALL,
-        nJump: true,
+        cost:
+          this.COST_PARKOUR * distance +
+          this.COST_FALL +
+          (fallDistance > 1 ? fallDistance : 0) +
+          (willPlace ? this.COST_PLACE : 0),
+        nJump: distance <= 2,
+        sJump: distance >= 3,
         dist: distance,
+        fallDistance,
         canStandOnTop: true,
-        down: true, // mark as downward jump
-        parkour: true, // mark as parkour
+        down: true,
+        parkour: true,
         originVec,
+        place: willPlace && below ? [below.clone()] : [],
       };
 
       neighbors.push(
@@ -268,12 +319,8 @@ class MoveDiagonalParkour extends Move {
     if (!this.config.parkour) return;
     if (this.config.fly) return;
 
-    const diagonalDirections = [
-      { x: 1, z: 1 },
-      { x: 1, z: -1 },
-      { x: -1, z: 1 },
-      { x: -1, z: -1 },
-    ];
+    const maxJump = this.config.maxDiagonalParkourDistance ?? 2;
+    const diagonalDirections = this.getDiagonalDirections(maxJump);
 
     for (const dir of diagonalDirections) {
       const originVec = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
@@ -281,63 +328,83 @@ class MoveDiagonalParkour extends Move {
       if (!this.isWalkable(originVec)) continue;
       if (this.isWater(originVec)) continue;
 
-      const adj1 = originVec.offset(dir.x, 0, 0);
-      const adj2 = originVec.offset(0, 0, dir.z);
-
-      this.addNeighbors(neighbors, originVec, adj1, adj2);
+      this.addNeighbors(neighbors, originVec, dir);
     }
   }
 
-  addNeighbors(neighbors, originVec, adj1, adj2) {
+  getDiagonalDirections(max) {
+    const dirs = [];
+    for (let x = -max; x <= max; x++) {
+      for (let z = -max; z <= max; z++) {
+        if (x === 0 || z === 0) continue;
+        dirs.push({ x, z });
+      }
+    }
+    return dirs;
+  }
+
+  addNeighbors(neighbors, originVec, dir) {
     if (!this.isStandable(originVec)) return;
 
-    const distance = 1;
-    const start = originVec.forward(1);
-    const landingNode = start.forward(distance);
-    if (!this.isWalkable(start)) return;
+    const landingNode = new DirectionalVec3(
+      originVec.x + dir.x,
+      originVec.y,
+      originVec.z + dir.z,
+      dir,
+    );
 
     if (!this.isStandable(landingNode)) return;
 
-    const adj1Blocked = this.isWalkable(adj1);
-    const adj2Blocked = this.isWalkable(adj2);
+    const cells = this.getLineCells(
+      originVec.x,
+      originVec.z,
+      landingNode.x,
+      landingNode.z,
+    );
 
-    if (!adj1Blocked || !adj2Blocked) {
-      return;
-    }
+    let hasRealGap = false;
 
-    for (let i = 1; i <= distance; i++) {
-      const t = i / distance;
+    for (let idx = 0; idx < cells.length; idx++) {
+      const { x, z } = cells[idx];
+      const isOrigin = idx === 0;
+      const isLastStep = idx === cells.length - 1;
 
-      const x = originVec.x + landingNode.dir.x * t;
-      const z = originVec.z + landingNode.dir.z * t;
-
-      const base = new DirectionalVec3(
-        Math.floor(x),
-        originVec.y,
-        Math.floor(z),
-        landingNode.dir,
-      );
+      const base = new DirectionalVec3(x, originVec.y, z, dir);
 
       const feet = base;
-      const feet2 = base.down(1);
       const head = base.up(1);
       const aboveHead = base.up(2);
+      const below = base.down(1);
 
-      if (!this.isAir(feet) && !this.isWater(feet)) return;
-      if (!this.isAir(feet2) && !this.isWater(feet2)) return;
-      if (!this.isWalkable(head) || !this.isWalkable(aboveHead)) return;
+      if (!this.isCellClear(feet) && !this.isWater(feet)) return;
+      if (!this.isCellClear(head) && !this.isWater(head)) return;
+      if (!this.isCellClear(aboveHead) && !this.isWater(aboveHead)) return;
 
-      const sideA = base.offset(landingNode.dir.x, 0, 0);
-      const sideB = base.offset(0, 0, landingNode.dir.z);
+      if (
+        !isOrigin &&
+        !isLastStep &&
+        (this.isAir(below) || this.isWater(below))
+      ) {
+        hasRealGap = true;
+      }
 
-      if (!this.isWalkable(sideA) && !this.isWalkable(sideB)) return;
+      if (!isOrigin) {
+        const sideA = base.offset(dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0, 0, 0);
+        const sideB = base.offset(0, 0, dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0);
+
+        if (!this.isWalkable(sideA) || !this.isWalkable(sideB)) return;
+      }
     }
 
+    if (!hasRealGap) return;
+
+    const distance = cells.length - 1;
     const parkourNode = landingNode.clone();
     parkourNode.attributes = {
       name: this.name,
       cost: this.COST_PARKOUR * distance + this.COST_DIAGONAL,
-      sJump: true,
+      nJump: distance === 2,
+      sJump: distance >= 3,
       diagonal: true,
       parkour: true,
       canStandOnTop: true,
@@ -346,6 +413,35 @@ class MoveDiagonalParkour extends Move {
     };
 
     neighbors.push(this.makeMovement(parkourNode, parkourNode.attributes.cost));
+  }
+
+  getLineCells(x0, z0, x1, z1) {
+    const cells = [];
+    let x = x0;
+    let z = z0;
+
+    const dx = Math.abs(x1 - x0);
+    const dz = Math.abs(z1 - z0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sz = z0 < z1 ? 1 : -1;
+    let err = dx - dz;
+
+    while (true) {
+      cells.push({ x, z });
+      if (x === x1 && z === z1) break;
+
+      const e2 = 2 * err;
+      if (e2 > -dz) {
+        err -= dz;
+        x += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        z += sz;
+      }
+    }
+
+    return cells;
   }
 }
 
@@ -354,12 +450,8 @@ class MoveDiagonalParkourUp extends Move {
     if (!this.config.parkour) return;
     if (this.config.fly) return;
 
-    const diagonalDirections = [
-      { x: 1, z: 1 },
-      { x: 1, z: -1 },
-      { x: -1, z: 1 },
-      { x: -1, z: -1 },
-    ];
+    const maxJump = this.config.maxDiagonalParkourDistance ?? 2;
+    const diagonalDirections = this.getDiagonalDirections(maxJump);
 
     for (const dir of diagonalDirections) {
       const originVec = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
@@ -367,96 +459,126 @@ class MoveDiagonalParkourUp extends Move {
       if (!this.isWalkable(originVec)) continue;
       if (this.isWater(originVec)) continue;
 
-      this.addNeighbors(neighbors, originVec);
+      this.addNeighbors(neighbors, originVec, dir);
     }
   }
 
-  addNeighbors(neighbors, originVec) {
+  getDiagonalDirections(max) {
+    const dirs = [];
+    for (let x = -max; x <= max; x++) {
+      for (let z = -max; z <= max; z++) {
+        if (x === 0 || z === 0) continue;
+        dirs.push({ x, z });
+      }
+    }
+    return dirs;
+  }
+
+  addNeighbors(neighbors, originVec, dir) {
     if (!this.isStandable(originVec)) return;
 
-    const minDistance = 1;
-    const maxDistance = 1; // allow small diagonal parkour
-    const start = originVec.forward(1);
-    if (!this.isWalkable(start)) return;
+    const landingNode = new DirectionalVec3(
+      originVec.x + dir.x,
+      originVec.y + 1,
+      originVec.z + dir.z,
+      dir,
+    );
 
-    for (let distance = minDistance; distance <= maxDistance; distance++) {
-      const landingNode = start.forward(distance).up(1);
+    if (!this.isStandable(landingNode)) return;
 
-      if (!this.isStandable(landingNode)) continue;
+    const cells = this.getLineCells(
+      originVec.x,
+      originVec.z,
+      landingNode.x,
+      landingNode.z,
+    );
+    const distance = cells.length - 1;
 
-      const sideA = landingNode.offset(landingNode.dir.x, 0, 0);
-      const sideB = landingNode.offset(0, 0, landingNode.dir.z);
+    let blocked = false;
 
-      if (!this.isWalkable(sideA) && !this.isWalkable(sideB)) continue;
+    for (let idx = 0; idx < cells.length; idx++) {
+      const { x, z } = cells[idx];
+      const isOrigin = idx === 0;
+      const t = idx / distance;
 
-      const bodyClear = [];
-      const feetGap = [];
-      let last = originVec;
+      // Interpolate height too, since this move rises by 1 block overall.
+      const y = originVec.y + (landingNode.y - originVec.y) * t;
 
-      // Validate full diagonal sweep
-      for (let i = 1; i <= distance; i++) {
-        const t = i / distance;
+      const base = new DirectionalVec3(x, Math.floor(y), z, dir);
 
-        // True diagonal interpolation
-        const x = originVec.x + landingNode.dir.x * t;
-        const z = originVec.z + landingNode.dir.z * t;
+      const feet = base;
+      const head = base.up(1);
+      const aboveHead = base.up(2);
 
-        const base = new DirectionalVec3(
-          Math.floor(x),
-          originVec.y,
-          Math.floor(z),
-          landingNode.dir,
-        );
-
-        const feet = base;
-        const head = base.up(1);
-        const aboveHead = base.up(2);
-
-        // Feet must not collide with solid block
-        if (!this.isAir(feet) && !this.isWater(feet)) {
-          return; // blocked path
-        }
-
-        // Body clearance (2 block tall entity)
-        if (!this.isWalkable(head) || !this.isWalkable(aboveHead)) {
-          return; // blocked head
-        }
-
-        // Prevent diagonal corner clipping strictly
-        const sideA = base.offset(landingNode.dir.x, 0, 0);
-        const sideB = base.offset(0, 0, landingNode.dir.z);
-
-        if (!this.isWalkable(sideA) && !this.isWalkable(sideB)) {
-          return; // hard blocked corner
-        }
+      if (!this.isCellClear(feet) && !this.isWater(feet)) {
+        blocked = true;
+        break;
+      }
+      if (!this.isCellClear(head) && !this.isWater(head)) {
+        blocked = true;
+        break;
+      }
+      if (!this.isCellClear(aboveHead) && !this.isWater(aboveHead)) {
+        blocked = true;
+        break;
       }
 
-      // Must actually jump over air
-      if (!feetGap.every((n) => this.isAir(n) || this.isWater(n))) continue;
+      if (!isOrigin) {
+        const sideA = base.offset(dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0, 0, 0);
+        const sideB = base.offset(0, 0, dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0);
 
-      // Must have head clearance
-      if (!bodyClear.every((n) => this.isWalkable(n))) continue;
-
-      // Valid diagonal parkour up
-      const parkourNode = landingNode.clone();
-      parkourNode.attributes = {
-        name: this.name,
-        cost: this.COST_PARKOUR * distance + this.COST_UP + this.COST_DIAGONAL,
-        sJump: true,
-        diagonal: true,
-        up: true,
-        parkour: true,
-        canStandOnTop: true,
-        dist: distance,
-        originVec,
-      };
-
-      neighbors.push(
-        this.makeMovement(parkourNode, parkourNode.attributes.cost),
-      );
-
-      break; // shortest valid only
+        if (!this.isWalkable(sideA) || !this.isWalkable(sideB)) {
+          blocked = true;
+          break;
+        }
+      }
     }
+
+    if (blocked) return;
+
+    const parkourNode = landingNode.clone();
+    parkourNode.attributes = {
+      name: this.name,
+      cost: this.COST_PARKOUR * distance + this.COST_UP + this.COST_DIAGONAL,
+      sJump: true,
+      diagonal: true,
+      up: true,
+      parkour: true,
+      canStandOnTop: true,
+      dist: distance,
+      originVec,
+    };
+
+    neighbors.push(this.makeMovement(parkourNode, parkourNode.attributes.cost));
+  }
+
+  getLineCells(x0, z0, x1, z1) {
+    const cells = [];
+    let x = x0;
+    let z = z0;
+
+    const dx = Math.abs(x1 - x0);
+    const dz = Math.abs(z1 - z0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sz = z0 < z1 ? 1 : -1;
+    let err = dx - dz;
+
+    while (true) {
+      cells.push({ x, z });
+      if (x === x1 && z === z1) break;
+
+      const e2 = 2 * err;
+      if (e2 > -dz) {
+        err -= dz;
+        x += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        z += sz;
+      }
+    }
+
+    return cells;
   }
 }
 
@@ -465,12 +587,8 @@ class MoveDiagonalParkourDown extends Move {
     if (!this.config.parkour) return;
     if (this.config.fly) return;
 
-    const diagonalDirections = [
-      { x: 1, z: 1 },
-      { x: 1, z: -1 },
-      { x: -1, z: 1 },
-      { x: -1, z: -1 },
-    ];
+    const maxJump = this.config.maxDiagonalParkourDistance ?? 2;
+    const diagonalDirections = this.getDiagonalDirections(maxJump);
 
     for (const dir of diagonalDirections) {
       const originVec = new DirectionalVec3(origin.x, origin.y, origin.z, dir);
@@ -478,65 +596,144 @@ class MoveDiagonalParkourDown extends Move {
       if (!this.isWalkable(originVec)) continue;
       if (this.isWater(originVec)) continue;
 
-      this.addNeighbors(neighbors, originVec);
+      this.addNeighbors(neighbors, originVec, dir);
     }
   }
 
-  addNeighbors(neighbors, originVec) {
+  getDiagonalDirections(max) {
+    const dirs = [];
+    for (let x = -max; x <= max; x++) {
+      for (let z = -max; z <= max; z++) {
+        if (x === 0 || z === 0) continue;
+        dirs.push({ x, z });
+      }
+    }
+    return dirs;
+  }
+
+  addNeighbors(neighbors, originVec, dir) {
     if (!this.isStandable(originVec)) return;
 
-    const distance = 1;
-    const start = originVec.forward(1);
-    const landingNode = start.forward(distance).down(1);
-    if (!this.isWalkable(start)) return;
+    const landingXZ = new DirectionalVec3(
+      originVec.x + dir.x,
+      originVec.y,
+      originVec.z + dir.z,
+      dir,
+    );
 
-    if (!this.isStandable(landingNode)) return;
+    // Scan downward from the landing column to find where we'd actually land,
+    // same approach as MoveForwardDown's maxFallDist logic.
+    const maxFall = this.config.maxFallDist ?? 3;
+    let landingNode = this.findStandablePosition(
+      landingXZ,
+      originVec.y - maxFall,
+      originVec.y,
+    );
+    let fallDistance = landingNode ? originVec.y - landingNode.y : 0;
+    let below = null;
+    let willPlace = false;
 
-    // Validate full diagonal sweep BEFORE drop
-    for (let i = 1; i <= distance; i++) {
-      const t = i / distance;
+    if (!landingNode) {
+      below = landingXZ.down(1);
+      while (fallDistance < maxFall && this.isAir(below)) {
+        fallDistance++;
+        below = below.down(1);
+      }
 
-      const x = originVec.x + landingNode.dir.x * t;
-      const z = originVec.z + landingNode.dir.z * t;
+      const canPlace = this.config.placeBlocks && this.hasScaffoldingBlocks();
+      if (
+        this.isAir(below) &&
+        canPlace &&
+        this.canPlaceBlock(below) &&
+        this.canAffordPlacement(1)
+      ) {
+        willPlace = true;
+        landingNode = below.up(1);
+      } else {
+        return;
+      }
+    }
 
-      const base = new DirectionalVec3(
-        Math.floor(x),
-        originVec.y,
-        Math.floor(z),
-        landingNode.dir,
-      );
+    if (fallDistance < 1) return;
 
-      const feet = base;
-      const head = base.up(1);
-      const aboveHead = base.up(2);
+    landingNode.dir = dir;
 
-      // Must jump over air before falling
-      if (!this.isAir(feet) && !this.isWater(feet)) return;
+    // Validate every point along the diagonal horizontal sweep at the
+    // origin's height (the flat part before the drop), same as before.
+    const cells = this.getLineCells(
+      originVec.x,
+      originVec.z,
+      landingXZ.x,
+      landingXZ.z,
+    );
+    const horizDistance = cells.length - 1;
 
-      // Full body clearance
-      if (!this.isWalkable(head) || !this.isWalkable(aboveHead)) return;
+    for (let idx = 0; idx < cells.length; idx++) {
+      const { x, z } = cells[idx];
+      const isOrigin = idx === 0;
 
-      // Strict diagonal corner prevention
-      const sideA = base.offset(landingNode.dir.x, 0, 0);
-      const sideB = base.offset(0, 0, landingNode.dir.z);
+      const base = new DirectionalVec3(x, originVec.y, z, dir);
 
-      if (!this.isWalkable(sideA) && !this.isWalkable(sideB)) return;
+      if (!this.isWalkable(base)) return;
+
+      if (!isOrigin) {
+        const sideA = base.offset(dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0, 0, 0);
+        const sideB = base.offset(0, 0, dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0);
+
+        if (!this.isWalkable(sideA) || !this.isWalkable(sideB)) return;
+      }
     }
 
     const parkourNode = landingNode.clone();
     parkourNode.attributes = {
       name: this.name,
-      cost: this.COST_PARKOUR * distance + this.COST_FALL + this.COST_DIAGONAL,
+      cost:
+        this.COST_PARKOUR * horizDistance +
+        this.COST_FALL +
+        (fallDistance > 1 ? fallDistance : 0) +
+        this.COST_DIAGONAL +
+        (willPlace ? this.COST_PLACE : 0),
       nJump: true,
       diagonal: true,
       down: true,
       parkour: true,
       canStandOnTop: true,
-      dist: distance,
+      dist: horizDistance,
+      fallDistance,
       originVec,
+      place: willPlace && below ? [below.clone()] : [],
     };
 
     neighbors.push(this.makeMovement(parkourNode, parkourNode.attributes.cost));
+  }
+
+  getLineCells(x0, z0, x1, z1) {
+    const cells = [];
+    let x = x0;
+    let z = z0;
+
+    const dx = Math.abs(x1 - x0);
+    const dz = Math.abs(z1 - z0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sz = z0 < z1 ? 1 : -1;
+    let err = dx - dz;
+
+    while (true) {
+      cells.push({ x, z });
+      if (x === x1 && z === z1) break;
+
+      const e2 = 2 * err;
+      if (e2 > -dz) {
+        err -= dz;
+        x += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        z += sz;
+      }
+    }
+
+    return cells;
   }
 }
 
@@ -570,5 +767,5 @@ registerMoves([
     testConfig: { parkour: true, breakBlocks: false, placeBlocks: false },
   }),
   new MoveDiagonalParkourUp(25),
-  new MoveDiagonalParkourDown(25),
+  // new MoveDiagonalParkourDown(25),
 ]);

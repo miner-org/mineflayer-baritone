@@ -1,22 +1,12 @@
-# 🏃‍♂️ Mineflayer Pathfinder
+# Mineflayer Pathfinder
 
 ## Overview
 
-An **advanced pathfinding plugin** for [Mineflayer](https://github.com/PrismarineJS/mineflayer) that includes:
-
-- ✅ **Smart Pathfinding** with A\* algorithm
-- ✅ **Parkour Moves** (jumps, gaps, angled jumps)
-- ✅ **Breaking Blocks** (intelligent block breaking)
-- ✅ **Placing Blocks** (scaffolding and towering)
-- ✅ **Swimming** (surface, underwater, entering/exiting water)
-- ✅ **Ladder Climbing** (up and down)
-- ✅ **Partial Path Handling** (automatic replanning)
-
-Bot navigates efficiently with adaptive strategies for different terrain types!
+An **advanced pathfinding plugin** for [Mineflayer](https://github.com/PrismarineJS/mineflayer)
 
 ---
 
-## 📦 Installation
+## Installation
 
 To install, run:
 
@@ -26,12 +16,12 @@ npm install @miner-org/mineflayer-baritone
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 ```js
 const mineflayer = require("mineflayer");
 const pathfinder = require("@miner-org/mineflayer-baritone").loader;
-const goals = require("@miner-org/mineflayer-baritone").goals;
+const goals = require("@miner-org/mineflayer-baritone").goals; // or just import the Goal Directlty 
 const { Vec3 } = require("vec3");
 
 const bot = mineflayer.createBot({ username: "PathfinderBot" });
@@ -55,18 +45,18 @@ bot.once("spawn", async () => {
 
 ---
 
-## 🎯 Navigation Methods
+## Navigation Methods
 
 ### Basic Navigation
 
 ```js
-// Direct pathfinding (best for short distances < 75 blocks)
+// Direct pathfinding 
 await bot.ashfinder.goto(goal);
 ```
 
 ---
 
-## 🎯 Available Goals
+## Available Goals
 
 ```js
 const { Vec3 } = require("vec3");
@@ -125,7 +115,7 @@ await bot.ashfinder.goto(notThatBlock);
 
 ---
 
-## ⚙️ Configuration
+## Configuration
 
 ```js
 // Enable/disable features
@@ -133,6 +123,7 @@ bot.ashfinder.config.parkour = true; // Allow parkour jumps
 bot.ashfinder.config.breakBlocks = true; // Allow breaking blocks
 bot.ashfinder.config.placeBlocks = true; // Allow placing blocks
 bot.ashfinder.config.swimming = true; // Allow swimming
+bot.ashfinder.config.greedy = true; // Strongly prefer a direct route toward the goal
 
 // Set limits
 bot.ashfinder.config.maxFallDist = 3; // Max safe fall distance
@@ -148,8 +139,14 @@ bot.ashfinder.config.disposableBlocks = [
 
 bot.ashfinder.config.blocksToAvoid = ["crafting_table", "chest", "furnace"];
 
-// Timeout settings
-bot.ashfinder.config.thinkTimeout = 30000; // 30 seconds
+// Segmented pathfinding and frontier handling
+bot.ashfinder.config.primaryTimeoutMs = 30000; // Preserve the full loaded-world search window
+bot.ashfinder.config.failureTimeoutMs = 30000;
+bot.ashfinder.config.maxFrontierHits = 50;
+bot.ashfinder.config.minSegmentBlocks = 5;
+bot.ashfinder.config.planAheadTicks = 150;
+bot.ashfinder.config.frontierWatchdogMs = 10000;
+bot.ashfinder.config.maxStalledCycles = 5;
 
 // Enable debug mode
 bot.ashfinder.debug = true;
@@ -157,7 +154,7 @@ bot.ashfinder.debug = true;
 
 ---
 
-## 🎮 Events
+## Events
 
 ```js
 // Path started
@@ -188,7 +185,7 @@ bot.ashfinder.on("stopped", () => {
 
 ---
 
-## 🏊 Advanced Features
+## Advanced Features
 
 ### Swimming
 
@@ -201,16 +198,6 @@ bot.ashfinder.config.swimming = true;
 // Navigate to underwater location
 const underwaterGoal = new goals.GoalExact(new Vec3(100, 50, 100));
 await bot.ashfinder.goto(underwaterGoal);
-```
-
-### Ladder Climbing
-
-The bot can climb ladders and vines:
-
-```js
-// Ladder climbing is automatic when pathfinding
-const highPlace = new goals.GoalExact(new Vec3(100, 100, 100));
-await bot.ashfinder.goto(highPlace);
 ```
 
 ### Block Breaking & Placing
@@ -238,15 +225,13 @@ bot.ashfinder.stop();
 
 ---
 
-## 🐛 Known Issues
+## Known Issues
 
 - **Parkour**: Can occasionally get stuck on complex parkour sequences. For short distances, consider disabling parkour if issues occur.
 - **Water exit**: Sometimes needs multiple attempts to climb out of water onto land.
-- **Long distances**: While the waypoint system helps, very long paths (1000+ blocks) may take time to compute.
-
 ---
 
-## 🔧 Troubleshooting
+## Troubleshooting
 
 ### Bot gets stuck
 
@@ -266,8 +251,9 @@ bot.ashfinder.config.breakBlocks = false;
 bot.ashfinder.config.breakBlocks = true;
 bot.ashfinder.config.placeBlocks = true;
 
-// Increase thinking timeout
-bot.ashfinder.config.thinkTimeout = 60000; // 60 seconds
+// Allow more search time for difficult loaded terrain
+bot.ashfinder.config.primaryTimeoutMs = 60000;
+bot.ashfinder.config.failureTimeoutMs = 60000;
 
 // Try a different goal type
 const nearGoal = new goals.GoalNear(targetPos, 5);
@@ -275,7 +261,7 @@ const nearGoal = new goals.GoalNear(targetPos, 5);
 
 ---
 
-## 📚 API Reference
+## API Reference
 
 ### Methods
 
@@ -297,7 +283,7 @@ const nearGoal = new goals.GoalNear(targetPos, 5);
 
 - if you want to use custom physics DO NOT USE `bot.loadPlugin()` instead just use `inject(bot, {useCustomPhysics: true})`
 
-## 🤝 Contributing
+## Contributing
 
 Pull requests are welcome! If you encounter issues or have suggestions:
 
@@ -310,12 +296,12 @@ Pull requests are welcome! If you encounter issues or have suggestions:
 
 ---
 
-## 📝 License
+## License
 
 ISC License
 
 ---
 
-## 🙏 Credits
+## Credits
 
 Built on top of [Mineflayer](https://github.com/PrismarineJS/mineflayer) and inspired by [Baritone](https://github.com/cabaletta/baritone) & [OrginalMineflayerBaritone](https://github.com/antisynth/mineflayer-baritone).

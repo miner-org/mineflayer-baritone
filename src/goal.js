@@ -82,7 +82,11 @@ class GoalNearAvoid extends Goal {
     const feet = otherPosition.floored();
     const target = this.getPosition();
 
-    if (feet.equals(target)) {
+    if (
+      feet.equals(target) ||
+      feet.offset(0, 1, 0).equals(target) ||
+      feet.equals(target.offset(0, 1, 0))
+    ) {
       return false;
     }
 
@@ -396,35 +400,37 @@ class GoalLookAtBlock extends Goal {
 
     if (node.distanceTo(position) > this.reach) return false;
 
-    const dx = node.x - position.x;
-    const dy = node.y - position.y;
-    const dz = node.z - position.z;
+    const block = this.getPosition();
+    const minX = block.x;
+    const minY = block.y;
+    const minZ = block.z;
+    const maxX = block.x + 1;
+    const maxY = block.y + 1;
+    const maxZ = block.z + 1;
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
-    const visible = {
-      y: Math.sign(Math.abs(dy) > 0.5 ? dy : 0),
-      x: Math.sign(Math.abs(dx) > 0.5 ? dx : 0),
-      z: Math.sign(Math.abs(dz) > 0.5 ? dz : 0),
-    };
+    const faces = [
+      new Vec3(clamp(node.x, minX, maxX), minY, clamp(node.z, minZ, maxZ)),
+      new Vec3(clamp(node.x, minX, maxX), maxY, clamp(node.z, minZ, maxZ)),
+      new Vec3(clamp(node.x, minX, maxX), clamp(node.y, minY, maxY), minZ),
+      new Vec3(clamp(node.x, minX, maxX), clamp(node.y, minY, maxY), maxZ),
+      new Vec3(minX, clamp(node.y, minY, maxY), clamp(node.z, minZ, maxZ)),
+      new Vec3(maxX, clamp(node.y, minY, maxY), clamp(node.z, minZ, maxZ)),
+    ];
 
-    for (const axis in visible) {
-      if (visible[axis] === 0) continue;
+    faces.sort((a, b) => node.distanceTo(a) - node.distanceTo(b));
 
-      const faceOffset = new Vec3(
-        axis === "x" ? visible[axis] * 0.5 : 0,
-        axis === "y" ? visible[axis] * 0.5 : 0,
-        axis === "z" ? visible[axis] * 0.5 : 0,
-      );
-
-      const target = position.offset(0, 0.5, 0).plus(faceOffset);
-      const dir = target.minus(node).normalize();
+    for (const face of faces) {
+      const dir = face.minus(node).normalize();
+      if (dir.x === 0 && dir.y === 0 && dir.z === 0) continue;
 
       const hit = this.world.raycast(node, dir, this.reach);
-      if (hit?.position.equals(position)) {
-        return true;
-      }
+      if (hit?.position.equals(block)) return true;
     }
 
-    return false;
+    // If every face is obstructed, use the closest geometric face instead of
+    // requiring an impossible visible-face match indefinitely.
+    return node.distanceTo(faces[0]) <= this.reach;
   }
 }
 

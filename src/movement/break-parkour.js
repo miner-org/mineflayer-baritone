@@ -25,7 +25,7 @@ class MoveBreakParkour1 extends Move {
 
     if (
       this.isWalkable(spaceNode1) &&
-      this.isWalkable(spaceNode2) &&
+      this.isCellClear(spaceNode2) &&
       this.isBreakable(breakNode1) &&
       !this.isSolid(breakNode2) &&
       this.isStandable(landingNode)
@@ -39,7 +39,7 @@ class MoveBreakParkour1 extends Move {
 
     if (
       this.isWalkable(spaceNode1) &&
-      this.isWalkable(spaceNode2) &&
+      this.isCellClear(spaceNode2) &&
       this.isBreakable(breakNode1) &&
       this.isBreakable(breakNode2) &&
       this.isStandable(landingNode)
